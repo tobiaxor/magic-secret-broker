@@ -270,7 +270,7 @@ def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: 
 
 
 def dialog_program(caller, command: str, secret: str, project: str, reason: str) -> str:
-    """once / always / deny / never; closing the window or the timeout denies this one request."""
+    """once / hour / day / always / deny / never; closing the window or the timeout denies this one request."""
     result = {"choice": "deny"}
     d = _Dialog("program", tr("Secret broker — unknown program"), tr("An unknown program wants into the vault"), f"secret-broker {command}", project)
     tk = d.tk
@@ -303,7 +303,8 @@ def dialog_program(caller, command: str, secret: str, project: str, reason: str)
         d.button(tr("Always deny"), lambda: pick("never"), side="left")
     armed = [d.button(tr("Once"), lambda: pick("once"), primary=True)]
     if rememberable:
-        armed.append(d.button(tr("Always this program"), lambda: pick("always")))
+        armed += [d.button(tr("For an hour"), lambda: pick("hour")), d.button(tr("For 24 hours"), lambda: pick("day")),
+                  d.button(tr("Always this program"), lambda: pick("always"))]
     d.root.bind("<Escape>", lambda _e: pick("deny"))
     d.root.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
     d.arm_after_delay(*armed)
@@ -1081,14 +1082,26 @@ def save_approvals(data: dict, path: Path = APPROVALS_FILE) -> None:
 
 def load_programs() -> dict:
     """{identity: {"decision": "allow" | "deny", ...}} for programs other than the trusted agents."""
-    return {k: v for k, v in _load_state(PROGRAMS_FILE).items() if isinstance(v, dict) and v.get("decision") in ("allow", "deny")}
+    now = time.time()
+
+    def live(v) -> bool:
+        if not isinstance(v, dict) or v.get("decision") not in ("allow", "deny"):
+            return False
+        until = v.get("until")
+        return until is None or (isinstance(until, (int, float)) and now < until <= now + DAY_APPROVAL_S + 60)
+
+    return {k: v for k, v in _load_state(PROGRAMS_FILE).items() if live(v)}
 
 
-def remember_program(caller, decision: str) -> None:
+PROGRAM_GRANTS = {"hour": 3600, "day": DAY_APPROVAL_S, "always": None}
+
+
+def remember_program(caller, decision: str, seconds: float | None = None) -> None:
     with state_lock():
         data = load_programs()
         data[caller.id] = {"decision": decision, "name": caller.name, "path": caller.path, "publisher": caller.publisher,
-                           "command": caller.command, "added": datetime.now().isoformat(timespec="seconds")}
+                           "command": caller.command, "added": datetime.now().isoformat(timespec="seconds"),
+                           **({"until": time.time() + seconds} if seconds else {})}
         _save_state(PROGRAMS_FILE, data)
 
 
@@ -1119,8 +1132,10 @@ def admit(args) -> int | None:
         choice = "remembered" if known["decision"] == "allow" else "deny"
     else:
         choice = dialog_program(who, args.cmd, secret, project_root(_cwd()), getattr(args, "reason", "") or "")
-        if choice == "never" or choice == "always":
-            remember_program(who, "allow" if choice == "always" else "deny")
+        if choice in PROGRAM_GRANTS:
+            remember_program(who, "allow", PROGRAM_GRANTS[choice])
+        elif choice == "never":
+            remember_program(who, "deny")
     audit(action="program", command=args.cmd, requested=secret, decision=choice, program=who.name, path=who.path, trail=who.trail)
     if choice in ("deny", "never"):
         return fail(tr("The user does not let {program} use the vault.", program=who.name), EXIT_DENIED)

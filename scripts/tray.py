@@ -395,6 +395,11 @@ class Window:
         self.ttk.Button(f, text=tr("Forget selected"), command=self._forget_program).pack(anchor="e")
         return f
 
+    def _program_answer(self, p: dict) -> str:
+        if p["decision"] != "allow":
+            return tr("refused")
+        return tr("until {when}", when=f"{datetime.fromtimestamp(p['until']):%d.%m %H:%M}") if p.get("until") else tr("let in")
+
     def _forget_program(self) -> None:
         for ident in self.prog_tree.selection():
             sb.forget_program(ident)
@@ -470,7 +475,7 @@ class Window:
 
         self.prog_tree.delete(*self.prog_tree.get_children())
         for ident, p in sorted(sb.load_programs().items(), key=lambda kv: str(kv[1].get("name")).lower()):
-            self.prog_tree.insert("", "end", iid=ident, values=(p.get("name"), tr("let in") if p["decision"] == "allow" else tr("refused"),
+            self.prog_tree.insert("", "end", iid=ident, values=(p.get("name"), self._program_answer(p),
                                                                 p.get("publisher"), p.get("command"), str(p.get("added", "")).replace("T", " ")))
 
         self.popup_tree.delete(*self.popup_tree.get_children())

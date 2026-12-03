@@ -2,7 +2,7 @@
 
 Run: <venv python> -E -s tests/test_keeper.py  (Windows; writes test entries to Credential Manager and removes them)
 """
-import contextlib, hashlib, hmac, io, os, sys, tempfile, threading, types
+import contextlib, hashlib, hmac, io, os, sys, tempfile, threading, time, types
 from pathlib import Path
 
 work = Path(tempfile.mkdtemp(prefix="sbkeep-"))
@@ -111,6 +111,19 @@ try:
     run(k, ["get", "Api"], caller=stranger)
     r = run(k, ["get", "Api"], caller=stranger)
     check("always allow is remembered", r["out"] == "value-1" and len(asked) == 3)
+    for answer, seconds in (("hour", 3600), ("day", 86400)):
+        asked.clear()
+        c = agent(agent=None, id=answer)
+        run(k, ["list"], caller=c)
+        run(k, ["list"], caller=c)
+        check(f"{answer} grant asks once", len(asked) == 1 and abs(sb.load_programs()[answer]["until"] - time.time() - seconds) < 30)
+        real_time = sb.time.time
+        sb.time.time = lambda: real_time() + seconds + 5
+        run(k, ["list"], caller=c)
+        check(f"{answer} grant expires", len(asked) == 2)
+        sb.time.time = real_time
+        sb.forget_program(answer)
+    asked[:] = [None] * 3
     answer = "once"
     for _ in range(2):
         run(k, ["get", "Api"], caller=agent(agent=None, id="other"))
