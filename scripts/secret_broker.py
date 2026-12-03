@@ -675,6 +675,8 @@ def _kr_get(user: str) -> str | None:
 
 
 def _kr_set(user: str, value: str) -> None:
+    if user in (str(KDBX_PATH), f"{KDBX_PATH}#transformed_key") and protected():
+        return
     blob = value.encode("utf-16-le")
     buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
     cred = _CREDENTIAL(
@@ -702,6 +704,9 @@ def open_vault(project: str | None = None, for_write: bool = False, interactive:
         raise Locked(tr("Vault file not found: {path}. Create it with: secret-broker init", path=KDBX_PATH))
     if VAULT_PROVIDER is not None and protected():
         return VAULT_PROVIDER(for_write)
+    if protected():
+        # Protection was turned on while this command waited in a window.
+        raise Locked(tr("Windows Hello protection was just turned on; run the command again."))
 
     pw_user = str(KDBX_PATH)
     tk_user = f"{KDBX_PATH}#transformed_key"
