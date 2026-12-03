@@ -389,8 +389,8 @@ class Window:
 
     def _programs_tab(self, nb):
         f = self.tk.Frame(nb, bg=sb.BG, padx=16, pady=14)
-        self._note(f, tr("Claude, Codex and Antigravity are always let in, recognised by their digital signature. Other programs ask once; your answers are here.")).pack(anchor="w", pady=(0, 8))
-        frame, self.prog_tree = self._tree(f, {tr("Program"): 150, tr("Answer"): 110, tr("Signed by"): 170, tr("Command"): 400, tr("Added"): 130})
+        self._note(f, tr("Claude, Codex and Antigravity are always let in, recognised by their digital signature. Other programs ask separately for each secret; your answers are here.")).pack(anchor="w", pady=(0, 8))
+        frame, self.prog_tree = self._tree(f, {tr("Program"): 150, tr("Access"): 230, tr("Answer"): 110, tr("Signed by"): 170, tr("Command"): 300, tr("Added"): 130})
         frame.pack(fill="both", expand=True, pady=(0, 8))
         self.ttk.Button(f, text=tr("Forget selected"), command=self._forget_program).pack(anchor="e")
         return f
@@ -475,7 +475,7 @@ class Window:
 
         self.prog_tree.delete(*self.prog_tree.get_children())
         for ident, p in sorted(sb.load_programs().items(), key=lambda kv: str(kv[1].get("name")).lower()):
-            self.prog_tree.insert("", "end", iid=ident, values=(p.get("name"), self._program_answer(p),
+            self.prog_tree.insert("", "end", iid=ident, values=(p.get("name"), p.get("scope") or tr("everything"), self._program_answer(p),
                                                                 p.get("publisher"), p.get("command"), str(p.get("added", "")).replace("T", " ")))
 
         self.popup_tree.delete(*self.popup_tree.get_children())

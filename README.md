@@ -100,9 +100,9 @@ The tray icon (amber with a red dot while a global default is `notify`) opens a 
 
 ### Which programs may ask
 
-The broker looks at the program behind each command: the chain of parent processes and their digital signatures. Claude (signed by Anthropic), Codex (OpenAI) and Antigravity (`agy.exe` / `antigravity*.exe` signed by Google) are let in, and so is anything they start. Every other program stops at a window showing its path, signature, command line and who started it: **Once**, **For an hour**, **For 24 hours**, **Always this program**, **Deny** or **Always deny**. Closing the window or leaving it for three minutes denies.
+The broker looks at the program behind each command: the chain of parent processes and their digital signatures. Claude (signed by Anthropic), Codex (OpenAI) and Antigravity (`agy.exe` / `antigravity*.exe` signed by Google) are let in, and so is anything they start. Every other program stops at a window showing its path, signature, command line and who started it: **Once**, **For an hour**, **For 24 hours**, **Always**, **Deny** or **Always deny**. Closing the window or leaving it for three minutes denies.
 
-A remembered answer is bound to the path and the publisher (or the file's hash when it is unsigned). For an interpreter such as Python or PowerShell it is also bound to the whole command line and the hash of the script; inline code and bare shells cannot be remembered. Review and forget the answers in the tray's **Programs** tab.
+A remembered answer is bound to the path and the publisher (or the file's hash when it is unsigned). For an interpreter such as Python or PowerShell it is also bound to the whole command line and the hash of the script; inline code and bare shells cannot be remembered. A consent covers one command on one secret (say `get Group/Title`); another secret or another command asks again. **Always deny** covers the whole program. The broker does not see files a script imports or code injected through variables such as `NODE_OPTIONS`, so a program posing as a remembered one gets the same secrets as that one, and no others without asking. Consents saved by versions that did not name a secret are ignored. Review and forget the answers in the tray's **Programs** tab.
 
 ### Vault cache in memory
 

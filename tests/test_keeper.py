@@ -123,18 +123,42 @@ try:
     run(k, ["get", "Api"], caller=stranger)
     r = run(k, ["get", "Api"], caller=stranger)
     check("always allow is remembered", r["out"] == "value-1" and len(asked) == 3)
+    for argv in (["get", "Group/New"], ["list"], ["set", "Api", "--generate"], ["delete", "Api"]):
+        asked.clear()
+        answer = "deny"
+        r = run(k, argv, caller=stranger)
+        check(f"consent for one secret does not cover {argv}", r["code"] == sb.EXIT_DENIED and len(asked) == 1)
+    check("cache pipe follows the same consent", vault_cache._admitted(stranger, "Api") and not vault_cache._admitted(stranger, "Group/New"))
+    answer = "never"
+    run(k, ["list"], caller=stranger)
+    check("always deny beats an earlier consent", run(k, ["get", "Api"], caller=stranger)["code"] == sb.EXIT_DENIED)
+    sb.forget_program("id")
+    with sb.state_lock():
+        sb._save_state(sb.PROGRAMS_FILE, {"old": {"decision": "allow"}})
+    asked.clear()
+    answer = "deny"
+    run(k, ["get", "Api"], caller=agent(agent=None, id="old"))
+    check("a consent without a scope asks again", len(asked) == 1)
+    asked.clear()
+    answer = "always"
+    class Swapped:
+        agent, program, name, path, publisher, command, trail = None, {"name": "x"}, "x", "x", "", "x", "x"
+        ids = iter(["before", "after", "after", "after"])
+        id = property(lambda self: next(self.ids))
+    run(k, ["list"], caller=Swapped())
+    check("consent binds to the program as it was when asked", "before list" in sb.load_programs() and "after list" not in sb.load_programs())
     for answer, seconds in (("hour", 3600), ("day", 86400)):
         asked.clear()
         c = agent(agent=None, id=answer)
         run(k, ["list"], caller=c)
         run(k, ["list"], caller=c)
-        check(f"{answer} grant asks once", len(asked) == 1 and abs(sb.load_programs()[answer]["until"] - time.time() - seconds) < 30)
+        check(f"{answer} grant asks once", len(asked) == 1 and abs(sb.load_programs()[f"{answer} list"]["until"] - time.time() - seconds) < 30)
         real_time = sb.time.time
         sb.time.time = lambda: real_time() + seconds + 5
         run(k, ["list"], caller=c)
         check(f"{answer} grant expires", len(asked) == 2)
         sb.time.time = real_time
-        sb.forget_program(answer)
+        sb.forget_program(f"{answer} list")
     asked[:] = [None] * 3
     answer = "once"
     for _ in range(2):
@@ -158,7 +182,7 @@ try:
     check("an edited file is refused", not sb.has_always("p", "Bpi"))
     sb.SETTINGS_FILE.write_text('{"default_mode": "notify"}')
     check("edited settings fall back to asking", sb.project_mode("p") == "prompt")
-    sb.PROGRAMS_FILE.write_text('{"evil": {"decision": "allow"}}')
+    sb.PROGRAMS_FILE.write_text('{"evil get Api": {"decision": "allow", "scope": "get Api"}}')
     asked.clear()
     k2 = keeper.Keeper()
     sb.STATE_KEY = None
