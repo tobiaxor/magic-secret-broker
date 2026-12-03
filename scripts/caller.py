@@ -72,6 +72,7 @@ for _fn, _args, _res in (
     (_crypt.CertGetNameStringW, [_P, _D, _D, _P, wintypes.LPWSTR, _D], _D),
     (_shell.CommandLineToArgvW, [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)], ctypes.POINTER(wintypes.LPWSTR)),
     (_k32.LocalFree, [_P], _P),
+    (_shell.SHGetFolderPathW, [_H, ctypes.c_int, _H, _D, wintypes.LPWSTR], ctypes.c_long),
 ):
     _fn.argtypes, _fn.restype = _args, _res
 
@@ -145,12 +146,18 @@ def _process(pid: int) -> dict | None:
         _k32.CloseHandle(h)
 
 
+def _program_files() -> str:
+    """Asked of Windows: the tray may run without this variable, and the environment is the starter's to forge."""
+    buf = ctypes.create_unicode_buffer(260)
+    return buf.value if _shell.SHGetFolderPathW(None, 0x26, None, 0, buf) == 0 else ""
+
+
 def _msys_parent(below: list[dict]) -> int | None:
     """A Git Bash exec replaces the Windows process, so the recorded Windows parent is gone; its own table knows the real one.
     It lists the program that was started, not the shell process left waiting for it."""
     ps = os.path.join(os.path.dirname(below[-1]["path"]), "ps.exe")
-    roots = [os.environ.get(v, "").lower() for v in ("ProgramFiles", "ProgramW6432")]
-    if not any(r and ps.lower().startswith(r + os.sep) for r in roots) or not os.path.isfile(ps):
+    root = _program_files().lower()
+    if not root or not ps.lower().startswith(root + os.sep) or not os.path.isfile(ps):
         return None
     try:
         out = subprocess.run([ps, "-l"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=5,

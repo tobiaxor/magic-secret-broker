@@ -75,6 +75,10 @@ if bash.exists():
     f.write_text(code.replace("'", '"') if "'" not in SCRIPTS else code)
     out = subprocess.run([str(bash), "-c", f'bash -c "exec \'{Path(sys.executable).as_posix()}\' \'{f.as_posix()}\'"'],
                          capture_output=True, text=True).stdout
+    bare = {k: v for k, v in os.environ.items() if k.upper() not in ("PROGRAMFILES", "PROGRAMW6432")}
+    inner = f"exec '{Path(sys.executable).as_posix()}' '{f.as_posix()}'"
+    out2 = subprocess.run([str(bash), "-c", f'bash -c "{inner}"'], capture_output=True, text=True, env=bare).stdout
+    check("and without ProgramFiles in the environment", str(os.getpid()) in out2)
     check(f"chain survives a Git Bash exec ({out.strip()})", str(os.getpid()) in out)
 
 print(f"\n{sum(results)}/{len(results)} passed")
