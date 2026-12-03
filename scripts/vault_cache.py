@@ -197,8 +197,10 @@ def _client(h):
     return caller.Caller(pid.value)
 
 
-def _admitted(who) -> bool:
-    return who is not None and bool(who.agent or (who.id and (sb.load_programs().get(who.id) or {}).get("decision") == "allow"))
+def _admitted(who, name: str) -> bool:
+    if who is None or who.agent:
+        return who is not None
+    return (sb.known_program(who.id, sb.program_scope("get", name)) or {}).get("decision") == "allow"
 
 
 def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: None) -> dict:
@@ -208,7 +210,7 @@ def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: 
         return {"ok": False, "reason": "bad request"}
     op = req.get("op")
     if op == "entry" and isinstance(req.get("name"), str):
-        if not _admitted(client()):
+        if not _admitted(client(), req["name"]):
             return {"ok": False, "reason": "program"}
         return cache.lookup(req["name"])
     if op == "status":

@@ -269,7 +269,7 @@ def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: 
     return result["choice"], comment.get().strip() if result["choice"] == "deny" else ""
 
 
-def dialog_program(caller, command: str, secret: str, project: str, reason: str) -> str:
+def dialog_program(caller, command: str, secret: str, project: str, reason: str, rememberable: bool) -> str:
     """once / hour / day / always / deny / never; closing the window or the timeout denies this one request."""
     result = {"choice": "deny"}
     d = _Dialog("program", tr("Secret broker — unknown program"), tr("An unknown program wants into the vault"), f"secret-broker {command}", project)
@@ -289,8 +289,11 @@ def dialog_program(caller, command: str, secret: str, project: str, reason: str)
     if reason:
         d.section(tr("REASON"))
         d.note(reason)
-    rememberable = caller.id is not None
-    if not rememberable:
+    if rememberable:
+        tk.Label(d.body, text=tr("A remembered consent covers only this program, and only: {scope}",
+                                 scope=program_scope(command, secret)),
+                 font=(FONT, 9), bg=BG, fg=MUTED, wraplength=d.px(440), justify="left").pack(anchor="w")
+    else:
         tk.Label(d.body, text=tr("This program cannot be remembered: nothing fixed says what it runs."), font=(FONT, 9), bg=BG,
                  fg=MUTED).pack(anchor="w")
 
@@ -304,7 +307,7 @@ def dialog_program(caller, command: str, secret: str, project: str, reason: str)
     armed = [d.button(tr("Once"), lambda: pick("once"), primary=True)]
     if rememberable:
         armed += [d.button(tr("For an hour"), lambda: pick("hour")), d.button(tr("For 24 hours"), lambda: pick("day")),
-                  d.button(tr("Always this program"), lambda: pick("always"))]
+                  d.button(tr("Always"), lambda: pick("always"))]
     d.root.bind("<Escape>", lambda _e: pick("deny"))
     d.root.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
     d.arm_after_delay(*armed)
@@ -1086,11 +1089,14 @@ def save_approvals(data: dict, path: Path = APPROVALS_FILE) -> None:
 
 
 def load_programs() -> dict:
-    """{identity: {"decision": "allow" | "deny", ...}} for programs other than the trusted agents."""
+    """{identity: deny} and {identity + scope: allow} answers for programs other than the trusted agents."""
     now = time.time()
 
     def live(v) -> bool:
         if not isinstance(v, dict) or v.get("decision") not in ("allow", "deny"):
+            return False
+        # Grants of older versions name no scope and covered the whole vault: ask again.
+        if v["decision"] == "allow" and not v.get("scope"):
             return False
         until = v.get("until")
         return until is None or (isinstance(until, (int, float)) and now < until <= now + DAY_APPROVAL_S + 60)
@@ -1101,12 +1107,27 @@ def load_programs() -> dict:
 PROGRAM_GRANTS = {"hour": 3600, "day": DAY_APPROVAL_S, "always": None}
 
 
-def remember_program(caller, decision: str, seconds: float | None = None) -> None:
+def program_scope(command: str, secret: str = "") -> str:
+    return f"{command} {secret}".rstrip()
+
+
+def known_program(ident: str | None, scope: str) -> dict | None:
+    """A refusal covers the program; a grant covers one command on one secret."""
+    data = load_programs() if ident else {}
+    known = data.get(ident)
+    if known and known["decision"] == "deny":
+        return known
+    known = data.get(f"{ident} {scope}")
+    return known if known and known["scope"] == scope else None
+
+
+def remember_program(caller, ident: str, decision: str, scope: str = "", seconds: float | None = None) -> None:
     with state_lock():
         data = load_programs()
-        data[caller.id] = {"decision": decision, "name": caller.name, "path": caller.path, "publisher": caller.publisher,
-                           "command": caller.command, "added": datetime.now().isoformat(timespec="seconds"),
-                           **({"until": time.time() + seconds} if seconds else {})}
+        data[f"{ident} {scope}".rstrip()] = {
+            "decision": decision, "scope": scope, "name": caller.name, "path": caller.path, "publisher": caller.publisher,
+            "command": caller.command, "added": datetime.now().isoformat(timespec="seconds"),
+            **({"until": time.time() + seconds} if seconds else {})}
         _save_state(PROGRAMS_FILE, data)
 
 
@@ -1128,19 +1149,20 @@ def admit(args) -> int | None:
         audit(action="program", command=args.cmd, decision="deny", program="?")
         return fail(tr("The calling program could not be identified."), EXIT_DENIED)
     ident = who.id
-    known = load_programs().get(ident) if ident else None
+    secret = getattr(args, "name", "") or ""
+    scope = program_scope(args.cmd, secret)
+    known = known_program(ident, scope)
     if known and known["decision"] == "allow" and VAULT_PROVIDER is not None and protected() and STATE_KEY is None:
         VAULT_PROVIDER(False)
-        known = load_programs().get(ident)
-    secret = getattr(args, "name", "") or ""
+        known = known_program(ident, scope)
     if known:
         choice = "remembered" if known["decision"] == "allow" else "deny"
     else:
-        choice = dialog_program(who, args.cmd, secret, project_root(_cwd()), getattr(args, "reason", "") or "")
+        choice = dialog_program(who, args.cmd, secret, project_root(_cwd()), getattr(args, "reason", "") or "", ident is not None)
         if choice in PROGRAM_GRANTS:
-            remember_program(who, "allow", PROGRAM_GRANTS[choice])
+            remember_program(who, ident, "allow", scope, PROGRAM_GRANTS[choice])
         elif choice == "never":
-            remember_program(who, "deny")
+            remember_program(who, ident, "deny")
     audit(action="program", command=args.cmd, requested=secret, decision=choice, program=who.name, path=who.path, trail=who.trail)
     if choice in ("deny", "never"):
         return fail(tr("The user does not let {program} use the vault.", program=who.name), EXIT_DENIED)
