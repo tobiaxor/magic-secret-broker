@@ -360,4 +360,6 @@ PL = {
     'let in': 'wpuszczany',
     'refused': 'odmowa',
     'Claude, Codex and Antigravity are always let in, recognised by their digital signature. Other programs ask once; your answers are here.': 'Claude, Codex i Antigravity wchodzą zawsze; broker rozpoznaje je po podpisie cyfrowym. Inne programy pytają, a zapamiętane odpowiedzi są tutaj.',
+    'For an hour': 'Na godzinę',
+    'until {when}': 'do {when}',
 }

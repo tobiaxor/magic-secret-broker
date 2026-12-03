@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 from ctypes import wintypes
 
 # Publisher (certificate organisation) -> allowed file names; None allows any program of that publisher.
@@ -247,18 +248,34 @@ def identity(p: dict) -> str | None:
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+OWN_SCRIPT = os.path.normcase(os.path.join(_HERE, "secret_broker.py"))
+OWN_LAUNCHER = os.path.normcase(os.path.join(os.path.dirname(_HERE), "bin", "secret-broker.exe"))
+
+
+def _own_pythons() -> set[str]:
+    exes = {sys.executable, getattr(sys, "_base_executable", None) or sys.executable}
+    return {os.path.normcase(os.path.join(os.path.dirname(e), n)) for e in exes for n in ("python.exe", "pythonw.exe")}
+
+
+def is_own(p: dict) -> bool:
+    """The broker's own processes, by full path: a program that merely borrows the name must still be asked about."""
+    path = os.path.normcase(p["path"])
+    if path == OWN_LAUNCHER:
+        return True
+    if path not in _own_pythons():
+        return False
+    script = next((a for a in _argv(p["cmd"])[1:] if not a.startswith("-")), "")
+    return os.path.isabs(script) and os.path.normcase(os.path.abspath(script)) in (OWN_SCRIPT, OWN_LAUNCHER)
+
+
 class Caller:
     def __init__(self, pid: int):
         self.chain = chain(pid)
         self.agent = next((p for p in self.chain if is_trusted(p)), None)
-        rest = [p for p in self.chain if not self._own(p)] or self.chain
+        rest = [p for p in self.chain if not is_own(p)]
         # A bare shell only relays; the program behind it is the one to name, unless the shell is all there is.
         self.program = next((p for p in rest if p["name"].lower() not in SHELLS or identity(p)), rest[0] if rest else None)
-
-    @staticmethod
-    def _own(p: dict) -> bool:
-        args = _argv(p["cmd"])
-        return any(os.path.basename(a).lower() in ("secret_broker.py", "secret-broker.exe") for a in args[:6]) and bool(INTERPRETERS.fullmatch(p["name"]))
 
     @property
     def id(self) -> str | None:

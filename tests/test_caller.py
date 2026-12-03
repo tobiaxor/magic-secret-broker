@@ -56,6 +56,14 @@ exe.write_bytes(b"one")
 one = caller.identity(P(str(exe)))
 exe.write_bytes(b"two")
 check("changed unsigned program, other identity", one and caller.identity(P(str(exe))) != one)
+launcher = P(caller.OWN_LAUNCHER, "secret-broker  get X")
+check("the broker's launcher is never the program asking", caller.is_own(launcher))
+check("so is its python", caller.is_own({**py, "cmd": f'"{sys.executable}" -E -s "{caller.OWN_SCRIPT}" get X'}))
+check("a namesake elsewhere is not the broker", not caller.is_own(P(str(work / "secret-broker.exe"), "secret-broker get X")))
+check("a script given our path as an argument is not the broker",
+      not caller.is_own({**py, "cmd": f'"{sys.executable}" "{script}" "{caller.OWN_SCRIPT}"'}))
+check("another python running our script name is not the broker",
+      not caller.is_own(P(str(work / "python.exe"), f'python "{caller.OWN_SCRIPT}"')))
 caller._publisher_of = real
 
 code = f"import sys,os;sys.path.insert(0,{SCRIPTS!r});import caller;c=caller.Caller(os.getpid());print(len(c.chain),[p['pid'] for p in c.chain])"
