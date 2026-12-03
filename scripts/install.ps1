@@ -1,42 +1,99 @@
 <#
 .SYNOPSIS
-    Installs the secret-broker command for the current Windows user.
+    Installs secret-broker into Program Files, where changing it needs administrator rights.
 
 .DESCRIPTION
-    Creates the venv in ~/.claude/tools/secret-broker/.venv and writes the `secret-broker` (sh) and
-    `secret-broker.cmd` shims into ~/.local/bin, both pointing at secret_broker.py in this repository.
-    The venv lives outside the repo so a `git clean` never breaks the command.
+    Copies a Python installation, the pinned dependencies and the scripts to $Target and adds $Target\bin to the machine PATH.
+    Run it as the user who uses the broker; it asks for elevation itself. Run again to update.
+    -Python must point to an installation in a folder that only administrators can change.
+    -Stage builds into a folder without elevation, PATH or shortcuts (used to test the installer).
 #>
+param(
+    [string]$Python = 'C:\Python313',
+    [string]$Target = (Join-Path $env:ProgramFiles 'MagicSecretBroker'),
+    [string]$UserProfile = $env:USERPROFILE,
+    [switch]$Stage
+)
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 
-$script = Join-Path $PSScriptRoot 'secret_broker.py'
-$home_  = $env:USERPROFILE
-$venv   = Join-Path $home_ '.claude\tools\secret-broker\.venv'
-$bin    = Join-Path $home_ '.local\bin'
-$python = Join-Path $venv 'Scripts\python.exe'
-
-if (-not (Test-Path $python)) {
-    # tkinter is required for the approval windows; python.org / uv builds include it.
-    uv venv --python 3.12 $venv
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+if (-not $Stage -and -not $admin) {
+    $list = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Python `"$Python`" -Target `"$Target`" -UserProfile `"$UserProfile`""
+    $p = Start-Process (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $list -Wait -PassThru
+    exit $p.ExitCode
 }
-uv pip install --python $python --require-hashes -r (Join-Path $PSScriptRoot 'requirements.txt')
+if (-not $Stage) { Start-Transcript (Join-Path $env:ProgramData 'MagicSecretBroker-install.log') -Force | Out-Null }
 
-New-Item -ItemType Directory -Force $bin | Out-Null
-$posix = '/' + $script.Substring(0, 1).ToLower() + ($script.Substring(2) -replace '\\', '/')
-$sh = "#!/bin/sh`nexec `"`$HOME/.claude/tools/secret-broker/.venv/Scripts/python.exe`" `"$posix`" `"`$@`"`n"
-[IO.File]::WriteAllText((Join-Path $bin 'secret-broker'), $sh, (New-Object Text.UTF8Encoding($false)))
-$cmd = "@`"%USERPROFILE%\.claude\tools\secret-broker\.venv\Scripts\python.exe`" `"$script`" %*`r`n"
-[IO.File]::WriteAllText((Join-Path $bin 'secret-broker.cmd'), $cmd, (New-Object Text.UTF8Encoding($false)))
+$writers = (Get-Acl $Python).Access | Where-Object {
+    $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]'WriteData,AppendData,Delete') -and
+    $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+}
+if ($writers) { throw "$Python can be changed by $($writers.IdentityReference -join ', '); choose a Python that only administrators can change." }
 
-# The tray icon (notifications, mode, history) starts with Windows; `get` in notify mode also starts it on demand.
-$pythonw = Join-Path $venv 'Scripts\pythonw.exe'
-$startup = [Environment]::GetFolderPath('Startup')
-$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $startup 'secret-broker tray.lnk'))
-$lnk.TargetPath = $pythonw
-$lnk.Arguments = "`"$script`" tray"
-$lnk.WorkingDirectory = $home_
+Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
+    Where-Object { -not $Stage -and $_.CommandLine -match 'secret_broker\.py"?\s+tray' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+
+$new = "$Target.new"
+if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+New-Item -ItemType Directory -Force "$new\app", "$new\bin" | Out-Null
+$global:LASTEXITCODE = 0
+$PSNativeCommandUseErrorActionPreference = $false
+robocopy $Python "$new\python" /E /NFL /NDL /NJH /NJS /XD __pycache__ site-packages Scripts Doc | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+$PSNativeCommandUseErrorActionPreference = $true
+
+$py = "$new\python\python.exe"
+& $py -E -s -m ensurepip --default-pip | Out-Null
+& $py -E -s -m pip install --disable-pip-version-check --no-cache-dir --only-binary :all: --require-hashes -r "$PSScriptRoot\requirements.txt" | Out-Null
+Copy-Item "$PSScriptRoot\*.py" "$new\app"
+
+# A native launcher: a shell script would need bash and breaks the chain of parent processes in Git Bash.
+$make = @'
+import io, sys, zipfile
+from pathlib import Path
+new, target = Path(sys.argv[1]), sys.argv[2]
+stub = (new / "python/Lib/site-packages/pip/_vendor/distlib/t64.exe").read_bytes()
+app = str(Path(target) / "app")
+main = f"import sys; sys.path.insert(0, {app!r}); import secret_broker; sys.exit(secret_broker.main())"
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w") as z:
+    z.writestr("__main__.py", main)
+python = str(Path(target) / "python" / "python.exe")
+shebang = '#!"' + python + '" -E -s' + chr(13) + chr(10)
+(new / "bin/secret-broker.exe").write_bytes(stub + shebang.encode() + buf.getvalue())
+'@
+$make | & $py -E -s - $new $Target
+& $py -E -s -m compileall -q "$new\app"
+
+$old = "$Target.old"
+if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+if (Test-Path $Target) { Rename-Item $Target (Split-Path $old -Leaf) }
+Rename-Item $new (Split-Path $Target -Leaf)
+if (Test-Path $old) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
+if ($Stage) { return }
+
+$bin = "$Target\bin"
+$key = (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+$path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+if (($path -split ';') -notcontains $bin) {
+    Set-ItemProperty $key.PSPath Path "$bin;$path" -Type ExpandString
+}
+
+# Programs already running keep the old PATH, so the former shims must reach the new broker too.
+$local = Join-Path $UserProfile '.local\bin'
+New-Item -ItemType Directory -Force $local | Out-Null
+$posix = '/' + $bin.Substring(0, 1).ToLower() + $bin.Substring(2).Replace('\', '/')
+[IO.File]::WriteAllText((Join-Path $local 'secret-broker'), "#!/bin/sh`nexec `"$posix/secret-broker.exe`" `"`$@`"`n")
+[IO.File]::WriteAllText((Join-Path $local 'secret-broker.cmd'), "@`"$bin\secret-broker.exe`" %*`r`n")
+
+$oldLnk = Join-Path $UserProfile 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\secret-broker tray.lnk'
+if (Test-Path $oldLnk) { Remove-Item $oldLnk }
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'secret-broker tray.lnk'))
+$lnk.TargetPath = "$Target\python\pythonw.exe"
+$lnk.Arguments = "-E -s `"$Target\app\secret_broker.py`" tray"
 $lnk.Save()
-
-Write-Host "secret-broker -> $script"
-Write-Host "Claude Code hook (PreToolUse, matcher Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell):"
-Write-Host "  `"$($python -replace '\\','/')`" `"$($script -replace '\\','/')`" guard-hook"
+Write-Host "Installed to $Target"
+Write-Host "Claude Code hook: `"$Target\python\python.exe`" -E -s `"$Target\app\secret_broker.py`" guard-hook"

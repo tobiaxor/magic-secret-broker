@@ -2,7 +2,7 @@
 
 Run: <venv python> -E -s tests/test_keeper.py  (Windows; writes test entries to Credential Manager and removes them)
 """
-import contextlib, hashlib, hmac, io, os, sys, tempfile, threading
+import contextlib, hashlib, hmac, io, os, sys, tempfile, threading, types
 from pathlib import Path
 
 work = Path(tempfile.mkdtemp(prefix="sbkeep-"))
@@ -40,11 +40,16 @@ keeper.hello.raise_prompt = lambda: None
 USERS = (str(sb.KDBX_PATH), f"{sb.KDBX_PATH}#transformed_key", sb.hello_user())
 
 
-def run(k, argv, stdin=b"", stdout_file=None):
+def agent(**kw):
+    return types.SimpleNamespace(**{"agent": {"name": "claude.exe"}, "program": {"name": "x.exe"}, "id": "id", "name": "x.exe", "path": "", "publisher": "",
+                                    "command": "", "trail": "", **kw})
+
+
+def run(k, argv, stdin=b"", stdout_file=None, caller=None):
     sb.VAULT_PROVIDER = k.vault
     keeper.KEEPER = k
     import base64
-    return keeper.run_command({"argv": argv, "cwd": str(work), "tty": False, "stdout_file": stdout_file,
+    return keeper.run_command({"argv": argv, "cwd": str(work), "tty": False, "stdout_file": stdout_file, "caller": caller or agent(),
                                "stdin": base64.b64encode(stdin).decode()})
 
 
@@ -88,14 +93,64 @@ try:
 
     check("cache pipe gives no entry while protected", vault_cache.Cache().lookup("Api") == {"ok": False, "reason": "off"})
 
+    stranger = agent(agent=None)
+    asked = []
+    answer = "deny"
+    def ask(*a):
+        asked.append(a)
+        return answer
+    sb.dialog_program = ask
+    r = run(k, ["get", "Api"], caller=stranger)
+    check("unknown program asked about and refused", r["code"] == sb.EXIT_DENIED and not r["out"] and len(asked) == 1)
+    answer = "never"
+    run(k, ["get", "Api"], caller=stranger)
+    r = run(k, ["list"], caller=stranger)
+    check("always deny is remembered", r["code"] == sb.EXIT_DENIED and len(asked) == 2)
+    sb.forget_program("id")
+    answer = "always"
+    run(k, ["get", "Api"], caller=stranger)
+    r = run(k, ["get", "Api"], caller=stranger)
+    check("always allow is remembered", r["out"] == "value-1" and len(asked) == 3)
+    answer = "once"
+    for _ in range(2):
+        run(k, ["get", "Api"], caller=agent(agent=None, id="other"))
+    check("once is not remembered", len(asked) == 5)
+    for argv in (["set", "Api", "--generate"], ["ask", "Api"], ["delete", "Api"], ["forget"], ["approvals"], ["mode", "notify"], ["cache", "off"]):
+        answer = "deny"
+        r = run(k, argv, caller=agent(agent=None, id=None))
+        check(f"{argv[0]} is gated", r["code"] == sb.EXIT_DENIED)
+    check("no identified caller is refused", run(k, ["list"], caller=agent(agent=None, program=None))["code"] == sb.EXIT_DENIED)
+
+    sb.grant_always("p", "Api")
+    old = sb.APPROVALS_FILE.read_bytes()
+    check("approval is signed", sb.has_always("p", "Api") and b"mac" in old)
+    sb.revoke("p", "Api")
+    sb.APPROVALS_FILE.write_bytes(old)
+    check("an older signed file is refused", not sb.has_always("p", "Api"))
+    sb.APPROVALS_FILE.write_text('{"p": ["Api"]}')
+    check("an unsigned file is refused", not sb.has_always("p", "Api"))
+    sb.APPROVALS_FILE.write_bytes(old.replace(b"Api", b"Bpi"))
+    check("an edited file is refused", not sb.has_always("p", "Bpi"))
+    sb.SETTINGS_FILE.write_text('{"default_mode": "notify"}')
+    check("edited settings fall back to asking", sb.project_mode("p") == "prompt")
+    sb.PROGRAMS_FILE.write_text('{"evil": {"decision": "allow"}}')
+    asked.clear()
+    k2 = keeper.Keeper()
+    sb.STATE_KEY = None
+    r = run(k2, ["get", "Api"], caller=agent(agent=None, id="evil"))
+    check("a planted program is checked after unlocking, then asked about", r["code"] == sb.EXIT_DENIED and len(asked) == 1)
+    sb.set_mode("notify", None)
+
     hello_ok = False
-    r = run(keeper.Keeper(), ["get", "Api"])
+    k3 = keeper.Keeper()
+    k3.lock()
+    r = run(k3, ["get", "Api"])
     check("Hello cancelled: locked", r["code"] == sb.EXIT_LOCKED and not r["out"])
     hello_ok = True
 
     k = keeper.Keeper()
     stop = threading.Event()
-    threading.Thread(target=vault_cache.serve, kwargs={"stop": stop, "on_run": lambda req: run(k, req["argv"])}, daemon=True).start()
+    threading.Thread(target=vault_cache.serve, kwargs={"stop": stop, "on_run": lambda req: run(k, req["argv"], caller=req["caller"])}, daemon=True).start()
     sb.VAULT_PROVIDER = None
     sb.ensure_tray = lambda *a: True
     out = io.StringIO()
@@ -105,6 +160,7 @@ try:
 
     k = keeper.Keeper()
     check("turned off", k.disable() is None and not sb.protected() and sb._kr_get(USERS[0]) == PW)
+    check("state is plain again", sb.load_settings()["default_mode"] == "notify" and "mac" not in sb.SETTINGS_FILE.read_text())
 finally:
     for u in USERS:
         sb._kr_del(u)

@@ -15,9 +15,29 @@ from secret_broker import tr
 KEY_NAME = "secret-broker-" + hashlib.sha256(str(sb.KDBX_PATH).lower().encode()).hexdigest()[:16]
 
 
+def _state_key(kp, create: bool = False) -> bytes | None:
+    """Kept in the vault's own CustomData, so only whoever can open the vault can sign approvals and settings."""
+    from lxml.etree import SubElement
+
+    meta = kp.tree.getroot().find("Meta")
+    for item in meta.findall("CustomData/Item"):
+        if item.findtext("Key") == STATE_KEY_NAME:
+            return base64.b64decode(item.findtext("Value") or "") or None
+    if not create:
+        return None
+    key = os.urandom(32)
+    data = meta.find("CustomData")
+    item = SubElement(data if data is not None else SubElement(meta, "CustomData"), "Item")
+    SubElement(item, "Key").text = STATE_KEY_NAME
+    SubElement(item, "Value").text = base64.b64encode(key).decode()
+    return key
+
+
 def _signature():
     st = sb.KDBX_PATH.stat()
     return st.st_mtime_ns, st.st_size
+
+STATE_KEY_NAME = "secret-broker.state-key"
 
 
 def _seal(key: bytes, challenge: bytes, password: str) -> str:
@@ -54,6 +74,8 @@ class Keeper:
 
     def lock(self) -> None:
         self.key = self.challenge = self.password = self.kp = self.sig = None
+        sb.STATE_KEY = None
+        sb._LAST_MAC.clear()
 
     def _sign(self, challenge: bytes, create: bool = False) -> bytes | None:
         def pump():
@@ -101,20 +123,33 @@ class Keeper:
         blob = _seal(key, challenge, password)
         if _open(key, json.loads(blob)) != password:
             return tr("Windows Hello did not confirm it is you; nothing was changed.")
+        # Read before protection starts, so the state as the user knows it is what gets signed.
+        state = {p: sb._load_state(p) for p in sb.SEALED_FILES}
         sb._kr_set(sb.hello_user(), blob)
         sb._kr_del(str(sb.KDBX_PATH))
         sb._kr_del(f"{sb.KDBX_PATH}#transformed_key")
         self.key, self.challenge, self.password, self.kp = key, challenge, password, None
+        self.vault()
+        with sb.state_lock():
+            for p, data in state.items():
+                if p.exists():
+                    sb._save_state(p, data)
         sb.audit(action="hello", decision="ok-tray", mode="on")
         return None
 
     def disable(self) -> str | None:
         if not self.unlock():
             return tr("Windows Hello did not confirm it is you; nothing was changed.")
+        self.vault()
+        state = {p: sb._load_state(p) for p in sb.SEALED_FILES}
         sb._kr_set(str(sb.KDBX_PATH), self.password)
         sb._kr_del(sb.hello_user())
         hello.delete_key(KEY_NAME)
         self.lock()
+        with sb.state_lock():
+            for p, data in state.items():
+                if p.exists():
+                    sb._save_state(p, data)
         sb.audit(action="hello", decision="ok-tray", mode="off")
         return None
 
@@ -137,6 +172,13 @@ class Keeper:
             except CredentialsError:
                 self.lock()
                 raise sb.Locked(tr("The remembered password no longer opens the vault."))
+            if sb.STATE_KEY is None:
+                sb.STATE_KEY = _state_key(kp)
+                if sb.STATE_KEY is None:
+                    with sb.file_lock("vault", 15):
+                        sb.STATE_KEY = _state_key(kp, create=True)
+                        sb.save_vault(kp)
+                    sig = _signature()
             if for_write:
                 self.kp = None
                 return kp
@@ -154,7 +196,7 @@ def run_command(req: dict) -> dict:
     try:
         argv = [str(a) for a in req["argv"]]
         sb.REMOTE = {"cwd": str(req["cwd"]), "tty": bool(req.get("tty")), "stdout_file": req.get("stdout_file") or None,
-                     "stdin": base64.b64decode(req.get("stdin") or "")}
+                     "caller": req.get("caller"), "stdin": base64.b64decode(req.get("stdin") or "")}
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             args = sb.build_parser().parse_args(argv)
             if args.cmd in sb.FORWARDED:

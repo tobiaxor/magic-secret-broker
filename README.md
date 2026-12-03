@@ -22,7 +22,7 @@ pwsh magic-secret-broker/scripts/install.ps1
 secret-broker init        # create a vault; you type the master password in a window
 ```
 
-The installer creates a venv in `~/.claude/tools/secret-broker/.venv` (dependencies pinned with hashes), writes `secret-broker` and `secret-broker.cmd` to `~/.local/bin` (add it to `PATH`), and puts a `secret-broker tray` shortcut in the Startup folder. You can also use an existing vault: point `vault` in the config (below) at it.
+The installer asks for administrator rights and copies Python, the dependencies (pinned with hashes) and the scripts to `C:\Program Files\MagicSecretBroker`, so a program running as you cannot change them. It puts the command on the machine `PATH` and the tray in the common Startup folder. The Python it copies (`-Python`, default `C:\Python313`) must itself be writable by administrators only. Run it again to update; approve the administrator prompt only when you started the update yourself. You can also use an existing vault: point `vault` in the config (below) at it.
 
 To teach your agent the workflow, copy [`skill/SKILL.md`](skill/SKILL.md) into its skills folder (Claude Code: `~/.claude/skills/secret-broker/SKILL.md`) or paste its rules into your `AGENTS.md` / `CLAUDE.md`.
 
@@ -98,6 +98,12 @@ The tray icon (amber with a red dot while a global default is `notify`) opens a 
 ![mode](docs/images/tray-mode.png)
 ![history](docs/images/tray-history.png)
 
+### Which programs may ask
+
+The broker looks at the program behind each command: the chain of parent processes and their digital signatures. Claude (signed by Anthropic), Codex (OpenAI) and Antigravity (`agy.exe` / `antigravity*.exe` signed by Google) are let in, and so is anything they start. Every other program stops at a window showing its path, signature, command line and who started it: **Once**, **Always this program**, **Deny** or **Always deny**. Closing the window or leaving it for three minutes denies.
+
+A remembered answer is bound to the path and the publisher (or the file's hash when it is unsigned). For an interpreter such as Python or PowerShell it is also bound to the whole command line and the hash of the script; inline code and bare shells cannot be remembered. Review and forget the answers in the tray's **Programs** tab.
+
 ### Vault cache in memory
 
 Every `get` opens the vault: start Python, decrypt the file and parse its XML (about 0.4 s for a vault with a few hundred entries; the slow Argon2 step is already skipped through the remembered key). With **Vault cache in memory** in the tray menu set to 1, 4 or 8 hours, the tray keeps the decrypted entries in its own process and `get` asks it through a named pipe that only your Windows account may open (no remote clients), which brings a `get` down to the Python start-up (about 0.15 s). Approvals, notifications, the audit log and the `no-file` check run exactly as before; the cache only answers what an entry holds.
@@ -111,6 +117,8 @@ By default the remembered master password sits in Windows Credential Manager, wh
 - the tray is the only process that opens the vault. Windows asks for Hello once, at the first use after the tray starts; the unlocked session then lasts until the tray exits (normally until you sign out or restart the computer);
 - `list`, `get`, `set`, `ask`, `delete` and `forget` are sent to the tray through its pipe. The tray runs the same checks, shows the same approval windows and writes the same audit log, and returns only what the command would print. The pipe no longer hands out entries on its own, and the vault cache setting has no effect;
 - the Secrets window unlocks through the same Hello key, or with the master password typed by hand, which also unlocks the tray for the session.
+
+While it is on, approvals, modes and remembered programs are signed with a key kept inside the vault. A file that was edited outside the broker, or swapped for an older one while the tray runs, counts as empty: the broker goes back to asking.
 
 Untick the menu item (one more Hello prompt) to move the password back to Credential Manager. Know your master password before turning this on: if Windows Hello is reset (new PIN container, cleared TPM), the remembered copy cannot be decrypted any more.
 
@@ -149,9 +157,10 @@ secret-broker protects against a **well-meaning but mistaken agent**: it keeps s
 It is **not** a security boundary against an agent that runs arbitrary commands as your Windows user, for example after a prompt injection. Such a process can:
 
 - read the remembered master password from Windows Credential Manager and open the vault directly, with no window and no log entry (not when the password is protected by Windows Hello: the process then needs you to pass a Hello prompt, or it has to go through the tray's approval);
-- edit the approval, settings and audit files, run from another project's directory, or click the approval window;
+- edit the audit log (and, without Hello protection, the approval and settings files), run from another project's directory, or click the approval window;
 - send keystrokes to an unlocked Secrets window (select an entry, copy) and read the clipboard; the log then shows the copy as made by you. It cannot unlock the window that way where Windows Hello is set up, but Hello guards the window only, not the remembered password itself;
-- stop or impersonate the tray icon, or replace the broker's scripts, venv or shims;
+- stop or impersonate the tray icon, for example with a copy that asks you for Windows Hello. Never confirm a Hello prompt you did not expect;
+- pass the program check by running under Claude, Codex or Antigravity, by injecting itself into one of them, or by forging its parent process;
 - ask the vault cache's pipe for any entry while the cache is on (not with Hello protection), or, with administrator rights, read the decrypted values (and, while the Secrets window is unlocked, the master password) from the tray's memory.
 
 The tray denies other processes of your user access to its memory (read, write, debug, thread injection) and restarts itself outside the venv launcher, which would otherwise keep an open handle to it. That closes one door only: it matters when the master password is protected by Windows Hello or not remembered at all, and Python cannot wipe a secret from memory after use, so values may linger in the tray until it exits.
