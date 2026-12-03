@@ -271,6 +271,17 @@ def _sensitive_values(spec: dict) -> list[str]:
     return [v for v in [spec["password"]] + [v for _k, v, prot in spec["custom"] if prot] if v]
 
 
+def _entries_under(group, skip=None) -> list:
+    """Walks the tree once; per-entry in_trash re-queries the Recycle Bin by XPath, which made search quadratic."""
+    if group is None:
+        return []
+    out = list(group.entries)
+    for g in group.subgroups:
+        if skip is None or g != skip:
+            out += _entries_under(g, skip)
+    return out
+
+
 def _fmt_time(t) -> str:
     try:
         return t.astimezone().strftime("%Y-%m-%d %H:%M") if t else ""
@@ -689,7 +700,8 @@ class SecretsWindow:
                         values=(e.username or "", e.url or "", _fmt_time(e.mtime)))
 
         if trash or q:
-            pool = [e for e in kp.entries if sb.in_trash(kp, e) == trash and (not q or self._matches(e, q))]
+            pool = [e for e in _entries_under(recycle if trash else kp.root_group, None if trash else recycle)
+                    if not q or self._matches(e, q)]
             for e in sorted(pool, key=lambda e: sb.entry_name(e).lower()):
                 add_entry("", e, (e.title or "") if trash else sb.entry_name(e))
             count = len(pool)
@@ -1055,7 +1067,7 @@ class SecretsWindow:
     def empty_trash(self) -> None:
         from tkinter import messagebox
         kp = self.session.kp
-        n = sum(1 for e in kp.entries if sb.in_trash(kp, e))
+        n = len(_entries_under(kp.recyclebin_group))
         if not n:
             return self.status(tr("The Recycle Bin is empty."))
         if not messagebox.askyesno(tr("Empty the Recycle Bin"), tr("Delete all {n} entries in the Recycle Bin permanently? This cannot be undone.", n=n),
