@@ -36,9 +36,12 @@ $writers = (Get-Acl $Python).Access | Where-Object {
 }
 if ($writers) { throw "$Python can be changed by $($writers.IdentityReference -join ', '); choose a Python that only administrators can change." }
 
-Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
-    Where-Object { -not $Stage -and $_.CommandLine -match 'secret_broker\.py"?\s+tray' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+function Stop-Broker {
+    if ($Stage) { return }
+    Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
+        Where-Object { $_.CommandLine -match 'secret_broker\.py"?\s+tray' -or "$($_.ExecutablePath)" -like "$Target\*" -or "$($_.ExecutablePath)" -like "$Target.old\*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
 
 $new = "$Target.new"
 if (Test-Path $new) { Remove-Item $new -Recurse -Force }
@@ -74,9 +77,13 @@ Assert-Native 'launcher'
 Assert-Native 'compileall'
 
 $old = "$Target.old"
+Stop-Broker
 if (Test-Path $old) { Remove-Item $old -Recurse -Force }
 if (Test-Path $Target) { Rename-Item $Target (Split-Path $old -Leaf) }
 Rename-Item $new (Split-Path $Target -Leaf)
+# Any command may have started the old tray again while the files were being swapped.
+Stop-Broker
+Start-Sleep 1
 if (Test-Path $old) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
 if ($Stage) { return }
 
