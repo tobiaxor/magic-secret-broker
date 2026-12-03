@@ -67,6 +67,18 @@ try:
     check("plain password and key removed", sb._kr_get(USERS[0]) is None and sb._kr_get(USERS[1]) is None)
     check("stored blob does not hold the password", PW not in sb._kr_get(USERS[2]))
 
+    sb.VAULT_PROVIDER = None
+    sb.dialog_password = lambda *a, **kw: {"password": PW, "remember": True}
+    try:
+        sb.open_vault("p")
+        refused = False
+    except sb.Locked:
+        refused = True
+    check("a command caught by turning Hello on is refused", refused)
+    sb._kr_set(USERS[0], PW)
+    sb._kr_set(USERS[1], "key")
+    check("the plain password cannot be stored while protected", sb._kr_get(USERS[0]) is None and sb._kr_get(USERS[1]) is None)
+
     prompts.clear()
     k = keeper.Keeper()
     sb.dialog_approve = lambda *a, **kw: ("once", "")

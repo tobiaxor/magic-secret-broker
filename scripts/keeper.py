@@ -142,8 +142,13 @@ class Keeper:
             return tr("Windows Hello did not confirm it is you; nothing was changed.")
         self.vault()
         state = {p: sb._load_state(p) for p in sb.SEALED_FILES}
-        sb._kr_set(str(sb.KDBX_PATH), self.password)
+        sealed = sb._kr_get(sb.hello_user())
         sb._kr_del(sb.hello_user())
+        try:
+            sb._kr_set(str(sb.KDBX_PATH), self.password)
+        except OSError:
+            sb._kr_set(sb.hello_user(), sealed)
+            raise
         hello.delete_key(KEY_NAME)
         self.lock()
         with sb.state_lock():
