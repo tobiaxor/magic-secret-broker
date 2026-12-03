@@ -39,7 +39,7 @@ if ($writers) { throw "$Python can be changed by $($writers.IdentityReference -j
 function Stop-Broker {
     if ($Stage) { return }
     Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
-        Where-Object { $_.CommandLine -match 'secret_broker\.py"?\s+tray' -or "$($_.ExecutablePath)" -like "$Target\*" -or "$($_.ExecutablePath)" -like "$Target.old\*" } |
+        Where-Object { $_.CommandLine -match 'secret_broker\.py"?\s+tray' -or "$($_.ExecutablePath)" -like "$Target\*" -or "$($_.ExecutablePath)" -like "$Target.old*\*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
@@ -76,15 +76,16 @@ Assert-Native 'launcher'
 & $py -E -s -m compileall -q "$new\app"
 Assert-Native 'compileall'
 
-$old = "$Target.old"
+# A fresh name each time: files of a tray that has just been stopped may stay locked for a while.
+$old = "$Target.old-$(Get-Date -Format yyyyMMddHHmmss)"
 Stop-Broker
-if (Test-Path $old) { Remove-Item $old -Recurse -Force }
 if (Test-Path $Target) { Rename-Item $Target (Split-Path $old -Leaf) }
 Rename-Item $new (Split-Path $Target -Leaf)
 # Any command may have started the old tray again while the files were being swapped.
 Stop-Broker
 Start-Sleep 1
-if (Test-Path $old) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
+Get-ChildItem (Split-Path $Target) -Directory -Filter "$(Split-Path $Target -Leaf).old*" |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 if ($Stage) { return }
 
 $bin = "$Target\bin"
