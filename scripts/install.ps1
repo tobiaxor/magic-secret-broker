@@ -15,12 +15,13 @@ param(
     [switch]$Stage
 )
 $ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $true
+
+function Assert-Native([string]$What) { if ($LASTEXITCODE) { throw "$What failed: $LASTEXITCODE" } }
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
 if (-not $Stage -and -not $admin) {
     $list = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Python `"$Python`" -Target `"$Target`" -UserProfile `"$UserProfile`""
-    $p = Start-Process (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $list -Wait -PassThru
+    $p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -ArgumentList $list -Wait -PassThru
     exit $p.ExitCode
 }
 if (-not $Stage) { Start-Transcript (Join-Path $env:ProgramData 'MagicSecretBroker-install.log') -Force | Out-Null }
@@ -39,15 +40,14 @@ Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
 $new = "$Target.new"
 if (Test-Path $new) { Remove-Item $new -Recurse -Force }
 New-Item -ItemType Directory -Force "$new\app", "$new\bin" | Out-Null
-$global:LASTEXITCODE = 0
-$PSNativeCommandUseErrorActionPreference = $false
 robocopy $Python "$new\python" /E /NFL /NDL /NJH /NJS /XD __pycache__ site-packages Scripts Doc | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
-$PSNativeCommandUseErrorActionPreference = $true
 
 $py = "$new\python\python.exe"
 & $py -E -s -m ensurepip --default-pip | Out-Null
+Assert-Native 'ensurepip'
 & $py -E -s -m pip install --disable-pip-version-check --no-cache-dir --only-binary :all: --require-hashes -r "$PSScriptRoot\requirements.txt" | Out-Null
+Assert-Native 'pip'
 Copy-Item "$PSScriptRoot\*.py" "$new\app"
 
 # A native launcher: a shell script would need bash and breaks the chain of parent processes in Git Bash.
@@ -66,7 +66,9 @@ shebang = '#!"' + python + '" -E -s' + chr(13) + chr(10)
 (new / "bin/secret-broker.exe").write_bytes(stub + shebang.encode() + buf.getvalue())
 '@
 $make | & $py -E -s - $new $Target
+Assert-Native 'launcher'
 & $py -E -s -m compileall -q "$new\app"
+Assert-Native 'compileall'
 
 $old = "$Target.old"
 if (Test-Path $old) { Remove-Item $old -Recurse -Force }
