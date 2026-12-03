@@ -1,3 +1,5 @@
 pykeepass==4.2.0
 pystray==0.19.5
-pillow==11.3.0
+pillow==13.0.0
+# 10.2 pulls in lazy-importer, a new package with one release and no named author.
+importlib-metadata<10.2
