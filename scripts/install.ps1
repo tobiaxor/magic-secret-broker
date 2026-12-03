@@ -12,15 +12,18 @@ param(
     [string]$Python = 'C:\Python313',
     [string]$Target = (Join-Path $env:ProgramFiles 'MagicSecretBroker'),
     [string]$UserProfile = $env:USERPROFILE,
-    [switch]$Stage
+    [switch]$Stage,
+    [switch]$Elevated
 )
 $ErrorActionPreference = 'Stop'
 
 function Assert-Native([string]$What) { if ($LASTEXITCODE) { throw "$What failed: $LASTEXITCODE" } }
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+# By SID: the group's name is translated on non-English Windows.
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
 if (-not $Stage -and -not $admin) {
-    $list = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Python `"$Python`" -Target `"$Target`" -UserProfile `"$UserProfile`""
+    if ($Elevated) { throw 'Administrator rights were not granted.' }
+    $list = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Python `"$Python`" -Target `"$Target`" -UserProfile `"$UserProfile`" -Elevated"
     $p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -ArgumentList $list -Wait -PassThru
     exit $p.ExitCode
 }
