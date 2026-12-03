@@ -306,6 +306,7 @@ class Window:
         nb.add(self._settings_tab(nb), text=tr("Mode"))
         nb.add(self._history_tab(nb), text=tr("History"))
         nb.add(self._approvals_tab(nb), text=tr("Standing approvals"))
+        nb.add(self._programs_tab(nb), text=tr("Programs"))
         nb.add(self._popups_tab(nb), text=tr("Notifications"))
         nb.bind("<<NotebookTabChanged>>", lambda _e: self.refresh())
 
@@ -386,6 +387,20 @@ class Window:
         ttk.Button(f, text=tr("Revoke selected"), command=self._revoke).pack(anchor="e")
         return f
 
+    def _programs_tab(self, nb):
+        f = self.tk.Frame(nb, bg=sb.BG, padx=16, pady=14)
+        self._note(f, tr("Claude, Codex and Antigravity are always let in, recognised by their digital signature. Other programs ask once; your answers are here.")).pack(anchor="w", pady=(0, 8))
+        frame, self.prog_tree = self._tree(f, {tr("Program"): 150, tr("Answer"): 110, tr("Signed by"): 170, tr("Command"): 400, tr("Added"): 130})
+        frame.pack(fill="both", expand=True, pady=(0, 8))
+        self.ttk.Button(f, text=tr("Forget selected"), command=self._forget_program).pack(anchor="e")
+        return f
+
+    def _forget_program(self) -> None:
+        for ident in self.prog_tree.selection():
+            sb.forget_program(ident)
+            sb.audit(action="program", decision="revoked-in-tray", program=ident)
+        self.refresh()
+
     def _popups_tab(self, nb):
         tk, ttk = self.tk, self.ttk
         f = tk.Frame(nb, bg=sb.BG, padx=16, pady=14)
@@ -452,6 +467,11 @@ class Window:
                 if not self.appr_tree.exists(iid):
                     self.appr_tree.insert("", "end", iid=iid, values=(
                         Path(p).name, n, tr("24 hours, until {when}", when=f"{datetime.fromtimestamp(t):%d.%m %H:%M}"), p))
+
+        self.prog_tree.delete(*self.prog_tree.get_children())
+        for ident, p in sorted(sb.load_programs().items(), key=lambda kv: str(kv[1].get("name")).lower()):
+            self.prog_tree.insert("", "end", iid=ident, values=(p.get("name"), tr("let in") if p["decision"] == "allow" else tr("refused"),
+                                                                p.get("publisher"), p.get("command"), str(p.get("added", "")).replace("T", " ")))
 
         self.popup_tree.delete(*self.popup_tree.get_children())
         for n, on in sorted(s["popup_secrets"].items(), key=lambda kv: kv[0].lower()):
@@ -541,6 +561,14 @@ def main() -> int:
 
     root = tk.Tk()
     root.withdraw()
+
+    def on_error(kind, value, _tb):
+        from tkinter import messagebox
+        if issubclass(kind, sb.Locked):
+            messagebox.showwarning("Secret broker", str(value), parent=root)
+            window.refresh()
+
+    root.report_callback_exception = on_error
     calls: queue.Queue = queue.Queue()
     icon: pystray.Icon
 
@@ -563,21 +591,25 @@ def main() -> int:
     popups = Popups(root, window.show_event)
 
     def set_default(mode, write=False):
-        return lambda _i, _it: (sb.set_mode(mode, None, write),
-                                sb.audit(project="*", action="mode", mode=mode, write=write, decision="ok-tray"),
-                                refresh_icon(), calls.put(window.refresh))
+        def go():
+            sb.set_mode(mode, None, write)
+            sb.audit(project="*", action="mode", mode=mode, write=write, decision="ok-tray")
+            refresh_icon()
+            window.refresh()
+        # On the Tk thread: a change may first need a Windows Hello prompt.
+        return lambda _i, _it: calls.put(go)
 
     def is_default(mode, write=False):
         return lambda _it: sb.load_settings()["write_default_mode" if write else "default_mode"] == mode
 
     def set_cache(hours):
-        def go(_i, _it):
+        def go():
             sb.set_cache_hours(hours)
             if not hours:
                 vault_cache.request({"op": "clear"})
             sb.audit(project="*", action="cache", mode=f"{hours}h", decision="ok-tray")
             refresh_icon()
-        return go
+        return lambda _i, _it: calls.put(go)
 
     def is_cache(hours):
         return lambda _it: sb.load_settings()["cache_hours"] == hours
@@ -612,7 +644,8 @@ def main() -> int:
         pystray.MenuItem(tr("Settings…"), lambda _i, _it: calls.put(lambda: window.show(0))),
         pystray.MenuItem(tr("History…"), lambda _i, _it: calls.put(lambda: window.show(1))),
         pystray.MenuItem(tr("Standing approvals…"), lambda _i, _it: calls.put(lambda: window.show(2))),
-        pystray.MenuItem(tr("Notifications…"), lambda _i, _it: calls.put(lambda: window.show(3))),
+        pystray.MenuItem(tr("Programs…"), lambda _i, _it: calls.put(lambda: window.show(3))),
+        pystray.MenuItem(tr("Notifications…"), lambda _i, _it: calls.put(lambda: window.show(4))),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(tr("Reading: ask in a window"), set_default("prompt"), checked=is_default("prompt"), radio=True),
         pystray.MenuItem(tr("Reading: notify only"), set_default("notify"), checked=is_default("notify"), radio=True),

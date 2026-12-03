@@ -30,6 +30,7 @@ for _fn, _args, _res in (
     (_k32.CreateNamedPipeW, [wintypes.LPCWSTR, _D, _D, _D, _D, _D, _D, _P], _H),
     (_k32.ConnectNamedPipe, [_H, _P], _B),
     (_k32.DisconnectNamedPipe, [_H], _B),
+    (_k32.GetNamedPipeClientProcessId, [_H, ctypes.POINTER(_D)], _B),
     (_k32.ReadFile, [_H, _P, _D, ctypes.POINTER(_D), _P], _B),
     (_k32.WriteFile, [_H, _P, _D, ctypes.POINTER(_D), _P], _B),
     (_k32.FlushFileBuffers, [_H], _B),
@@ -85,13 +86,15 @@ def _user_only_sa() -> _SA:
 
 
 def leave_launcher(argv: list[str]) -> bool:
-    """A venv's python.exe is a launcher that stays alive as our parent with a full-access handle to us, which would
-    undo harden_process. Start again straight from the base interpreter; True means the caller should exit."""
+    """Whoever started us (a venv launcher, or any program) holds a full-access handle to us, which would undo
+    harden_process. Start again straight from the base interpreter; True means the caller should exit."""
     base = getattr(sys, "_base_executable", None)
-    if os.environ.get("SECRET_BROKER_DIRECT") or not base or os.path.normcase(base) == os.path.normcase(sys.executable):
+    if os.environ.get("SECRET_BROKER_DIRECT") or not base:
         return False
     exe = Path(base).with_name(Path(sys.executable).name)
-    env = {**os.environ, "__PYVENV_LAUNCHER__": sys.executable, "SECRET_BROKER_DIRECT": "1"}
+    env = {**os.environ, "SECRET_BROKER_DIRECT": "1"}
+    if os.path.normcase(base) != os.path.normcase(sys.executable):
+        env["__PYVENV_LAUNCHER__"] = sys.executable
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     try:
         subprocess.Popen([str(exe if exe.exists() else base), "-E", "-s", *argv], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -186,13 +189,27 @@ class Cache:
                     "entries": len(self.entries) if self.entries is not None else 0}
 
 
-def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None) -> dict:
+def _client(h):
+    pid = wintypes.DWORD()
+    if not _k32.GetNamedPipeClientProcessId(h, ctypes.byref(pid)):
+        return None
+    import caller
+    return caller.Caller(pid.value)
+
+
+def _admitted(who) -> bool:
+    return who is not None and bool(who.agent or (who.id and (sb.load_programs().get(who.id) or {}).get("decision") == "allow"))
+
+
+def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: None) -> dict:
     try:
         req = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {"ok": False, "reason": "bad request"}
     op = req.get("op")
     if op == "entry" and isinstance(req.get("name"), str):
+        if not _admitted(client()):
+            return {"ok": False, "reason": "program"}
         return cache.lookup(req["name"])
     if op == "status":
         return cache.status()
@@ -203,7 +220,7 @@ def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None) -> dict:
         on_show()
         return {"ok": True}
     if op == "run" and on_run is not None and isinstance(req.get("argv"), list) and isinstance(req.get("cwd"), str):
-        return on_run(req)
+        return on_run({**req, "caller": client()})
     return {"ok": False, "reason": "bad request"}
 
 
@@ -241,7 +258,7 @@ def _answer(h, cache: Cache, on_show, on_run) -> None:
         if not _k32.ReadFile(h, ctypes.cast(buf, ctypes.c_void_p), MAX_MSG, ctypes.byref(got), None):
             return
         try:
-            resp = _handle(cache, buf.raw[:got.value], on_show, on_run)
+            resp = _handle(cache, buf.raw[:got.value], on_show, on_run, lambda: _client(h))
         except Exception as e:  # noqa: BLE001 - one bad request must not stop the server
             resp = {"ok": False, "reason": "error", "detail": type(e).__name__}
         data = json.dumps(resp, ensure_ascii=False).encode("utf-8")

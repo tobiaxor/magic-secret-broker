@@ -74,6 +74,8 @@ DAY_APPROVAL_S = 24 * 3600
 AUDIT_FILE = STATE_DIR / "audit.jsonl"
 NO_FILE_STATE = STATE_DIR / "no_file.json"
 SETTINGS_FILE = STATE_DIR / "settings.json"
+PROGRAMS_FILE = STATE_DIR / "programs.json"
+SEALED_FILES = (APPROVALS_FILE, DAY_APPROVALS_FILE, SETTINGS_FILE, PROGRAMS_FILE)
 MODES = {"prompt": tr("Ask in a window"), "notify": tr("Notify only")}
 TRAY_MUTEX = r"Local\secret-broker-tray"
 NO_FILE_TAG = "no-file"
@@ -88,7 +90,11 @@ STANDARD_FIELDS = {"password": "password", "username": "username", "url": "url",
 VAULT_PROVIDER = None
 DIALOG_PARENT = None
 REMOTE: dict | None = None
-FORWARDED = ("list", "get", "set", "ask", "delete", "forget")
+FORWARDED = ("list", "get", "set", "ask", "delete", "forget", "approvals", "mode", "cache")
+# Tray only: the key (kept inside the vault) that signs approvals and settings while the password is Hello-protected.
+STATE_KEY: bytes | None = None
+_LAST_MAC: dict[str, str] = {}
+_REPORTED: dict[str, str] = {}
 
 EXIT_DENIED = 1
 EXIT_NOT_FOUND = 2
@@ -102,6 +108,7 @@ THEMES = {
     "forget": {"accent": "#ea580c", "hover": "#c2410c", "tint": "#fff7ed", "soft": "#fed7aa", "icon": ""},
     "store": {"accent": "#059669", "hover": "#047857", "tint": "#ecfdf5", "soft": "#a7f3d0", "icon": ""},
     "ask": {"accent": "#7c3aed", "hover": "#6d28d9", "tint": "#f5f3ff", "soft": "#ddd6fe", "icon": ""},
+    "program": {"accent": "#b91c1c", "hover": "#991b1b", "tint": "#fef2f2", "soft": "#fecaca", "icon": ""},
     "delete": {"accent": "#b91c1c", "hover": "#991b1b", "tint": "#fef2f2", "soft": "#fecaca", "icon": ""},
 }
 BG = "#ffffff"
@@ -260,6 +267,48 @@ def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: 
     d.arm_after_delay(once, day, always)
     d.run(deny)
     return result["choice"], comment.get().strip() if result["choice"] == "deny" else ""
+
+
+def dialog_program(caller, command: str, secret: str, project: str, reason: str) -> str:
+    """once / always / deny / never; closing the window or the timeout denies this one request."""
+    result = {"choice": "deny"}
+    d = _Dialog("program", tr("Secret broker — unknown program"), tr("An unknown program wants into the vault"), f"secret-broker {command}", project)
+    tk = d.tk
+    d.section(tr("PROGRAM"))
+    tk.Label(d.body, text=caller.name, font=(FONT, 15, "bold"), bg=BG, fg=DANGER).pack(anchor="w")
+    for line in (caller.path, tr("Signed by: {org}", org=caller.publisher) if caller.publisher else tr("No valid signature")):
+        tk.Label(d.body, text=line, font=(FONT, 9), bg=BG, fg=MUTED, wraplength=d.px(440), justify="left").pack(anchor="w")
+    tk.Frame(d.body, bg=BG, height=d.px(10)).pack()
+    d.section(tr("COMMAND"))
+    d.note(caller.command[:400] or "?")
+    d.section(tr("STARTED BY"))
+    d.note(caller.trail)
+    if secret:
+        d.section(tr("SECRET"))
+        tk.Label(d.body, text=secret, font=(MONO, 12, "bold"), bg=BG, fg=FG).pack(anchor="w", pady=(0, d.px(8)))
+    if reason:
+        d.section(tr("REASON"))
+        d.note(reason)
+    rememberable = caller.id is not None
+    if not rememberable:
+        tk.Label(d.body, text=tr("This program cannot be remembered: nothing fixed says what it runs."), font=(FONT, 9), bg=BG,
+                 fg=MUTED).pack(anchor="w")
+
+    def pick(choice: str):
+        result["choice"] = choice
+        d.root.destroy()
+
+    deny = d.button(tr("Deny"), lambda: pick("deny"), side="left")
+    if rememberable:
+        d.button(tr("Always deny"), lambda: pick("never"), side="left")
+    armed = [d.button(tr("Once"), lambda: pick("once"), primary=True)]
+    if rememberable:
+        armed.append(d.button(tr("Always this program"), lambda: pick("always")))
+    d.root.bind("<Escape>", lambda _e: pick("deny"))
+    d.root.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
+    d.arm_after_delay(*armed)
+    d.run(deny)
+    return result["choice"]
 
 
 def _masked(value: str) -> str:
@@ -983,23 +1032,104 @@ def _write_json(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
-def load_approvals() -> dict:
+def _mac(path: Path, data) -> str:
+    text = path.name + "\0" + json.dumps(data, sort_keys=True, ensure_ascii=False)
+    return hmac.new(STATE_KEY, text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _load_state(path: Path) -> dict:
+    """With Hello protection a file changed outside the broker, or swapped for an older one, counts as empty."""
     try:
-        return json.loads(APPROVALS_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
         return {}
+    if not isinstance(raw, dict):
+        return {}
+    sealed = set(raw) == {"mac", "data"} and isinstance(raw["mac"], str) and isinstance(raw["data"], dict)
+    data = raw["data"] if sealed else raw
+    if not protected() or STATE_KEY is None:
+        return data
+    if not sealed or not hmac.compare_digest(raw["mac"].encode(), _mac(path, data).encode()) \
+            or _LAST_MAC.setdefault(path.name, raw["mac"]) != raw["mac"]:
+        stamp = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+        if _REPORTED.get(path.name) != stamp:
+            _REPORTED[path.name] = stamp
+            audit(action="tampered", file=path.name, decision="ignored")
+        return {}
+    return data
+
+
+def _save_state(path: Path, data: dict) -> None:
+    if not protected():
+        return _write_json(path, data)
+    if STATE_KEY is None:
+        if VAULT_PROVIDER is None:
+            raise Locked(tr("Only the tray may change this while Windows Hello protects the vault."))
+        VAULT_PROVIDER(False)
+    mac = _mac(path, data)
+    _write_json(path, {"mac": mac, "data": data})
+    _LAST_MAC[path.name] = mac
+
+
+def load_approvals() -> dict:
+    return _load_state(APPROVALS_FILE)
 
 
 def save_approvals(data: dict, path: Path = APPROVALS_FILE) -> None:
-    _write_json(path, data)
+    _save_state(path, data)
+
+
+def load_programs() -> dict:
+    """{identity: {"decision": "allow" | "deny", ...}} for programs other than the trusted agents."""
+    return {k: v for k, v in _load_state(PROGRAMS_FILE).items() if isinstance(v, dict) and v.get("decision") in ("allow", "deny")}
+
+
+def remember_program(caller, decision: str) -> None:
+    with state_lock():
+        data = load_programs()
+        data[caller.id] = {"decision": decision, "name": caller.name, "path": caller.path, "publisher": caller.publisher,
+                           "command": caller.command, "added": datetime.now().isoformat(timespec="seconds")}
+        _save_state(PROGRAMS_FILE, data)
+
+
+def forget_program(ident: str) -> None:
+    with state_lock():
+        data = load_programs()
+        if data.pop(ident, None) is not None:
+            _save_state(PROGRAMS_FILE, data)
+
+
+def admit(args) -> int | None:
+    """None lets the command run; an exit code refuses it. Trusted agents pass, anything else needs the user's word."""
+    import caller as callers
+
+    who = REMOTE.get("caller") if REMOTE is not None else callers.Caller(os.getpid())
+    if who is not None and who.agent:
+        return None
+    if who is None or not who.program:
+        audit(action="program", command=args.cmd, decision="deny", program="?")
+        return fail(tr("The calling program could not be identified."), EXIT_DENIED)
+    ident = who.id
+    known = load_programs().get(ident) if ident else None
+    if known and known["decision"] == "allow" and VAULT_PROVIDER is not None and protected() and STATE_KEY is None:
+        VAULT_PROVIDER(False)
+        known = load_programs().get(ident)
+    secret = getattr(args, "name", "") or ""
+    if known:
+        choice = "remembered" if known["decision"] == "allow" else "deny"
+    else:
+        choice = dialog_program(who, args.cmd, secret, project_root(_cwd()), getattr(args, "reason", "") or "")
+        if choice == "never" or choice == "always":
+            remember_program(who, "allow" if choice == "always" else "deny")
+    audit(action="program", command=args.cmd, requested=secret, decision=choice, program=who.name, path=who.path, trail=who.trail)
+    if choice in ("deny", "never"):
+        return fail(tr("The user does not let {program} use the vault.", program=who.name), EXIT_DENIED)
+    return None
 
 
 def load_day_approvals() -> dict:
     """{project: {name: expiry epoch seconds}}, expired grants dropped."""
-    try:
-        data = json.loads(DAY_APPROVALS_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    data = _load_state(DAY_APPROVALS_FILE)
     now = time.time()
     live = {p: {n: t for n, t in grants.items() if now < t <= now + DAY_APPROVAL_S + 60} for p, grants in data.items()}
     return {p: g for p, g in live.items() if g}
@@ -1096,10 +1226,7 @@ def approval(project: str, name: str) -> str | None:
 
 def load_settings() -> dict:
     """Read mode (get) and write mode (set): a global default plus per-project overrides; popup filter for the tray."""
-    try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        data = {}
+    data = _load_state(SETTINGS_FILE)
     out = {}
     for key in ("", "write_"):
         mode = data.get(f"{key}default_mode")
@@ -1760,6 +1887,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run(args) -> int:
+    if args.cmd in FORWARDED:
+        try:
+            refused = admit(args)
+            if refused is not None:
+                return refused
+            if VAULT_PROVIDER is not None and protected() and args.cmd != "forget":
+                VAULT_PROVIDER(False)
+        except Locked as e:
+            return fail(str(e), EXIT_LOCKED)
     return {"list": cmd_list, "get": cmd_get, "set": cmd_set, "ask": cmd_ask, "init": cmd_init, "approvals": cmd_approvals, "forget": cmd_forget, "delete": cmd_delete,
             "mode": cmd_mode, "cache": cmd_cache, "open": cmd_open, "tray": cmd_tray, "guard-hook": cmd_guard_hook}[args.cmd](args)
 
