@@ -244,12 +244,13 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
     label = f"{spec['email']} @ {spec['server']}"
     s = bw.Session(key[0], spec["email"], _device_id())
     password, remember, error = _remembered(user), False, ""
-    for _ in range(3):
+    from_memory = password is not None
+    for _ in range(4):
         if password is None:
             if not interactive:
                 raise sb.Locked(tr("The Bitwarden account {account} is locked; run any secret-broker command to unlock it.", account=label))
             res = sb.dialog_password(label, error, project)
-            password, remember = res.get("password"), bool(res.get("remember"))
+            password, remember, from_memory = res.get("password"), bool(res.get("remember")), False
             if password is None:
                 raise sb.Locked(tr("The user did not unlock the vault."))
         try:
@@ -259,17 +260,26 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
                 if 0 not in e.providers:
                     raise sb.Locked(tr("This account needs a two-step login method other than an authenticator app; "
                                        "add an authenticator app (TOTP) to it."))
-                code = sb.dialog_code(label, project) if interactive else None
-                if not code:
-                    raise sb.Locked(tr("The user did not unlock the vault."))
-                token = s.login(password, two_factor=(0, code))
+                token = None
+                for _attempt in range(3):
+                    code = sb.dialog_code(label, project) if interactive else None
+                    if not code:
+                        raise sb.Locked(tr("The user did not unlock the vault."))
+                    try:
+                        token = s.login(password, two_factor=(0, code))
+                        break
+                    except bw.TwoFactorRequired:
+                        continue
+                else:
+                    raise sb.Locked(tr("The two-step login code was not accepted."))
             if token:
                 _remember(user + "#2fa", token)
         except bw.BitwardenError as e:
             if e.status in (400, 401) and not isinstance(e, bw.TwoFactorRequired):
-                if sb._kr_get(user) == password:
+                if from_memory:
                     sb._kr_del(user)
-                password, error = None, tr("Wrong password, try again.")
+                    sb._kr_del(user + "#hello")
+                password, error, from_memory = None, tr("Wrong password, try again."), False
                 continue
             raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
         if remember:
@@ -278,6 +288,14 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
         sb.audit(action="unlock", vault=label, decision="ok")
         return s
     raise sb.Locked(tr("Could not unlock the vault."))
+
+
+def _revision(value: str | None) -> str:
+    """Sortable form of an ISO timestamp: the official server trims trailing zeros of the fraction, Vaultwarden does not."""
+    if not value:
+        return ""
+    head, _, frac = value.rstrip("Z").partition(".")
+    return f"{head}.{frac.ljust(7, '0')[:7]}"
 
 
 class _Expired(Exception):
@@ -335,10 +353,11 @@ class BitwardenStore:
             raise sb.Locked(tr("The organization {org} has no collection {collection}.", org=self.spec["organization"],
                                collection=self.spec["collection"]))
         self.items = {}
+        self.ambiguous = set()
         out = {}
         seen = self.s.__dict__.setdefault("seen", {})
         for c in data.get("ciphers") or []:
-            rev = c.get("revisionDate") or ""
+            rev = _revision(c.get("revisionDate"))
             if rev < seen.get(c["id"], ""):
                 # The server handed back an older copy than this session already saw: keep using nothing from it.
                 sb.audit(action="tampered", vault=self.vault, file=c["id"], decision="refused")
@@ -349,10 +368,13 @@ class BitwardenStore:
                 continue
             entry = self._entry(c)
             if entry.name in out:
-                entry.ambiguous = True
+                self.ambiguous.add(entry.name)
             out[entry.name] = entry
             self.items[entry.name] = c
-        return {n: e for n, e in out.items() if not getattr(e, "ambiguous", False)}
+        for n in self.ambiguous:
+            out.pop(n)
+            self.items.pop(n)
+        return out
 
     def _entry(self, c: dict):
         import bitwarden as bw
@@ -378,6 +400,8 @@ class BitwardenStore:
     def write(self, name: str, values: list[tuple[str, str, bool]], add_no_file: bool) -> None:
         import bitwarden as bw
 
+        if name in self.ambiguous:
+            raise sb.Locked(tr("Several items in the collection are named {name}; rename them in Bitwarden first.", name=name))
         old = self.items.get(name)
         if old is not None:
             fresh = self.s._request("GET", f"/api/ciphers/{old['id']}")

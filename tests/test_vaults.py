@@ -81,6 +81,18 @@ try:
     sb._kr_set(USERS[0], PW)
     sb._kr_set(USERS[2], PW2)
 
+    from pykeepass import PyKeePass
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    kpd.add_entry(kpd.root_group, "lb:clash", "x", "y")
+    kpd.save()
+    r = run(["vault", "add", "lb", "--kdbx", str(SECOND)])
+    check("add refused when default-vault names would clash", r["code"] == sb.EXIT_NOT_FOUND and "lb" not in vaults.registry())
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    kpd.delete_entry(kpd.find_entries(title="lb:clash", first=True))
+    kpd.save()
+    run(["vault", "add", "lb", "--kdbx", "../lionbridge.kdbx"])
+    check("relative path resolves against the caller's directory", vaults.registry().get("lb", {}).get("path") == str(SECOND.resolve()))
+    run(["vault", "remove", "lb"])
     r = run(["vault", "add", "lb", "--kdbx", str(SECOND)])
     check("add asks in a window", r["code"] == 0 and ("vault", "add", "lb") in dialogs)
     answers["vault"] = False
@@ -137,6 +149,16 @@ try:
     run(["vault", "bind", "lb"])
 
     sb.set_mode("notify", None, write=True)
+    run(["vault", "unbind", "lb"])
+    stored = []
+    real_store = sb.dialog_store
+    sb.dialog_store = lambda *a, **k: (stored.append(a[0]), real_store(*a, **k))[1]
+    run(["set", "lb:Svc/other", "--stdin"], stdin=b"v")
+    check("notify-mode saving does not cover an unbound vault", stored == ["lb:Svc/other"])
+    sb.dialog_store = real_store
+    run(["vault", "bind", "lb"])
+    check("reserved field names are refused", run(["set", "lb:Svc/other", "--attr", "secret-broker:no-file=false"])["code"] == sb.EXIT_NOT_FOUND
+          and run(["ask", "lb:Svc/other", "--field", "Secret-Broker:history"])["code"] == sb.EXIT_NOT_FOUND)
     r = run(["set", "lb:Svc/api", "--stdin", "--username", "svc"], stdin=b"new-value\n")
     check("set writes into the named vault", r["code"] == 0 and "Svc/api" in vaults.store_for("lb", vaults.registry()["lb"]).load(None)
           and "Svc/api" not in vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None))
@@ -150,9 +172,17 @@ try:
     check("delete trashes in the named vault", r["code"] == 0 and run(["get", "lb:Svc/typed"])["code"] == sb.EXIT_NOT_FOUND)
     sb.set_mode(None, None, write=True)
 
+    sb.grant_always(str(project), "lb:Hosting/db")
+    sb.grant_day(str(project), "lb:Hosting/db")
+    sb.grant_always(str(project), "Hosting/db")
     run(["vault", "remove", "lb"])
     check("remove drops the vault and its bindings", "lb" not in vaults.registry() and vaults.bound(str(project), False) == []
           and run(["get", "lb:Hosting/db"])["code"] == sb.EXIT_NOT_FOUND)
+    check("remove drops only that vault's approvals", sb.approval(str(project), "lb:Hosting/db") is None
+          and sb.has_always(str(project), "Hosting/db"))
+    sb.revoke(str(project), "Hosting/db")
+    check("revision order ignores trimmed zeros",
+          vaults._revision("2026-01-01T00:00:00.12Z") < vaults._revision("2026-01-01T00:00:00.1234567Z"))
     run(["vault", "add", "lb", "--kdbx", str(SECOND)])
 
     real_protected, sealed_user = sb.protected, "bw:hello-test@example.test"
@@ -233,6 +263,18 @@ try:
         live.access_token, live.refresh_token, live.expires, live.synced = "bad", "bad", 0, (0.0, None)
         r = run(["get", "pp:Hosting/api"])
         check("expired tokens: logs in again", r["code"] == 0 and next(iter(vaults._SESSIONS.values())) is not live)
+        okey = s.key_for(org)
+        cols = [c["id"] for c in s.sync()["collections"] if c["organizationId"] == org and bw.decrypt_str(okey, c["name"]) == "afro"]
+        for _ in range(2):
+            s.create_cipher({"type": 1, "organizationId": org, "name": bw.encrypt(okey, "Dup/x"), "notes": None, "favorite": False,
+                             "reprompt": 0, "login": {"username": None, "password": bw.encrypt(okey, "d"), "uris": None},
+                             "fields": []}, cols)
+        next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
+        live_count = lambda: len([c for c in s.sync()["ciphers"] if not c.get("deletedDate")])
+        before = live_count()
+        r = run(["set", "pp:Dup/x", "--stdin"], stdin=b"overwrite")
+        check("duplicate names are not listed or overwritten", r["code"] == sb.EXIT_LOCKED
+              and "pp:Dup/x" not in run(["list"])["out"] and live_count() == before)
         r = run(["delete", "pp:Hosting/api"])
         check("bitwarden delete goes to trash", r["code"] == 0 and run(["get", "pp:Hosting/api"])["code"] == sb.EXIT_NOT_FOUND
               and any(c.get("deletedDate") for c in s.sync()["ciphers"]))

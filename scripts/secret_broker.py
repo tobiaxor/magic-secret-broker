@@ -852,8 +852,12 @@ def save_vault(kp):
     return fresh
 
 
+RESERVED_FIELD_PREFIX = "secret-broker:"
+
+
 def valid_field_name(key: str) -> bool:
-    return bool(key) and '"' not in key and all(c.isprintable() for c in key)
+    """Fields named secret-broker:* hold the broker's own marks (no-file, history) and are not the agent's to set."""
+    return bool(key) and '"' not in key and all(c.isprintable() for c in key) and not key.lower().startswith(RESERVED_FIELD_PREFIX)
 
 
 def ensure_group(kp, parts: list[str]):
@@ -1278,6 +1282,23 @@ def drop_secret_state(name: str) -> None:
             save_settings(settings)
 
 
+def drop_vault_state(prefix: str) -> None:
+    """A removed vault takes its approvals, no-file names and notification choices along: a later vault of the same id starts clean."""
+    with state_lock():
+        always = load_approvals()
+        save_approvals({p: [n for n in names if not n.startswith(prefix)] for p, names in always.items()
+                        if any(not n.startswith(prefix) for n in names)})
+        day = load_day_approvals()
+        save_approvals({p: {n: t for n, t in g.items() if not n.startswith(prefix)} for p, g in day.items()}, DAY_APPROVALS_FILE)
+        nf = load_no_file()
+        nf["names"] = [n for n in nf["names"] if not n.startswith(prefix)]
+        nf["values"] = {k: v for k, v in nf["values"].items() if not str(v.get("name", "")).startswith(prefix)}
+        save_no_file(nf)
+        settings = load_settings()
+        settings["popup_secrets"] = {k: v for k, v in settings["popup_secrets"].items() if not k.startswith(prefix)}
+        save_settings(settings)
+
+
 def forget_no_file(name: str) -> None:
     with state_lock():
         data = load_no_file()
@@ -1605,7 +1626,9 @@ def _set_locked(args, target, project, changes) -> int:
         return 0
 
     fields = [f"{c['field']}:{c['state']}" for c in changes]
-    if project_mode(project, write=True) == "notify" and ensure_tray():
+    import vaults
+    in_project = target.vault == vaults.DEFAULT or target.vault in vaults.bound(project, interactive=False)
+    if in_project and project_mode(project, write=True) == "notify" and ensure_tray():
         ok, comment, opts = True, "", {"no_file": bool(args.no_file), "always": False}
         audit(project=project, action="set", secret=name, fields=fields, decision="notified", reason=args.reason, **opts)
     else:
@@ -1852,13 +1875,23 @@ def cmd_vault(args) -> int:
         if args.id in reg:
             return fail(tr("Vault {vault} already exists; remove it first.", vault=args.id), EXIT_NOT_FOUND)
         if args.kdbx:
-            spec = {"type": "kdbx", "path": str(Path(args.kdbx).expanduser().resolve()), "keyfile": args.keyfile or None}
+            here = Path(_cwd())
+            spec = {"type": "kdbx", "path": str((here / Path(args.kdbx).expanduser()).resolve()),
+                    "keyfile": str((here / Path(args.keyfile).expanduser()).resolve()) if args.keyfile else None}
         else:
             spec = {"type": "bitwarden", "server": (args.server or "").rstrip("/"), "email": args.email or "",
                     "organization": args.org or "", "collection": args.collection or ""}
         spec["label"] = args.label or args.id
         if not vaults._valid_spec(spec):
             return fail(tr("Give --kdbx PATH, or --server https://... --email --org --collection."), EXIT_NOT_FOUND)
+        try:
+            clash = sorted(n for n in vaults.store_for(vaults.DEFAULT, reg[vaults.DEFAULT]).load(project)
+                           if n.startswith(args.id + ":"))
+        except Locked as e:
+            return fail(str(e), EXIT_LOCKED)
+        if clash:
+            return fail(tr("The default vault has entries named {names}; with a vault {vault} they could not be told apart. "
+                           "Rename them or pick another id.", names=", ".join(clash[:5]), vault=args.id), EXIT_NOT_FOUND)
         if not dialog_vault("add", args.id, vaults.describe(spec), None):
             audit(action="vault-add", vault=args.id, decision="deny")
             return fail(tr("The vault was not added."), EXIT_DENIED)
@@ -1870,6 +1903,7 @@ def cmd_vault(args) -> int:
             return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
         reg.pop(args.id)
         vaults.save_registry(reg)
+        drop_vault_state(args.id + ":")
         with state_lock():
             data = vaults.bindings()
             for b in data.values():

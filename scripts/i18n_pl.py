@@ -405,4 +405,7 @@ PL = {
     'organization name': 'nazwa organizacji',
     '{count} entries from {source} ({prefix}) will be copied, with their current values only (not their history). The originals stay where they are; approvals move to the new names.': 'Zostanie skopiowanych {count} wpisów z {source} ({prefix}), tylko z bieżącymi wartościami (bez historii). Oryginały zostają na miejscu; zgody przechodzą na nowe nazwy.',
     '{name} was changed meanwhile; run the command again.': 'Wpis {name} zmienił się w międzyczasie; uruchom polecenie jeszcze raz.',
+    'The two-step login code was not accepted.': 'Kod logowania dwuetapowego nie został przyjęty.',
+    'Several items in the collection are named {name}; rename them in Bitwarden first.': 'Kilka wpisów w kolekcji nazywa się {name}; najpierw zmień ich nazwy w Bitwardenie.',
+    'The default vault has entries named {names}; with a vault {vault} they could not be told apart. Rename them or pick another id.': 'Sejf domyślny ma wpisy o nazwach {names}; przy sejfie {vault} nie dałoby się ich odróżnić. Zmień ich nazwy albo wybierz inny identyfikator.',
 }
