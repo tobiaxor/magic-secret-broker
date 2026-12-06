@@ -16,6 +16,7 @@ from secret_broker import tr
 
 DEFAULT = "default"
 PROJECT_FILE = ".secret-broker.json"
+ALL_PROJECTS = "*"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 NO_FILE_FIELD = "secret-broker:no-file"
 HISTORY_FIELD = "secret-broker:history"
@@ -100,15 +101,16 @@ def requested(project: str) -> list[str]:
 def bound(project: str, interactive: bool = True) -> list[str]:
     """Vaults visible in this project besides the default one; asks once about each vault the repository requests."""
     reg = registry()
+    everywhere = bindings().get(ALL_PROJECTS, {"vaults": []})["vaults"]
     b = bindings().get(project, {"vaults": [], "declined": []})
     if interactive:
         for vid in requested(project):
-            if vid in reg and vid not in b["vaults"] and vid not in b["declined"]:
+            if vid in reg and vid not in b["vaults"] and vid not in everywhere and vid not in b["declined"]:
                 ok = sb.dialog_vault("bind", vid, describe(reg[vid]), project)
                 sb.audit(project=project, action="vault-bind", vault=vid, decision="ok" if ok else "deny", source=PROJECT_FILE)
                 (bind if ok else decline)(project, vid)
         b = bindings().get(project, b)
-    return [v for v in b["vaults"] if v in reg]
+    return [v for v in sorted(set(b["vaults"]) | set(everywhere)) if v in reg]
 
 
 def describe(spec: dict) -> str:
@@ -180,7 +182,12 @@ class KdbxStore:
         sb.save_vault(self.kp)
 
     def trash(self, name: str) -> None:
-        sb.trash_entry(self.kp, sb.vault_entries(self.kp)[name])
+        self.trash_many([name])
+
+    def trash_many(self, names) -> None:
+        entries = sb.vault_entries(self.kp)
+        for n in names:
+            sb.trash_entry(self.kp, entries[n])
         sb.save_vault(self.kp)
 
 

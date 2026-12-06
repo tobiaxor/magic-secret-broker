@@ -416,4 +416,9 @@ PL = {
     'The new place already holds different entries named {names}; nothing was moved.': 'W nowym miejscu są już inne wpisy o nazwach {names}; niczego nie przeniesiono.',
     'Some entries did not arrive intact ({names}); the vault still points to the old place.': 'Część wpisów nie dotarła w całości ({names}); sejf nadal wskazuje stare miejsce.',
     'Moved {vault}: {count} entries. The old copy is still at {source}; delete it when you no longer need it.': 'Przeniesiono {vault}: {count} wpisów. Stara kopia nadal jest w {source}; usuń ją, gdy nie będzie potrzebna.',
+    "{count} entries from {source} ({prefix}) move here, with their current values only (not their history). Each original goes to the source's recycle bin once its copy is verified, and its approvals move to the new name ({vault}:Group/Title).": '{count} wpisów z {source} ({prefix}) przechodzi tutaj, tylko z bieżącymi wartościami (bez historii). Każdy oryginał trafia do kosza sejfu źródłowego, gdy jego kopia zostanie sprawdzona, a zgody przechodzą na nową nazwę ({vault}:Grupa/Tytuł).',
+    "after a verified copy, put the originals in the source's recycle bin": 'po sprawdzonej kopii przenieś oryginały do kosza sejfu źródłowego',
+    'bind or unbind for every project (the vault then behaves like the default one)': 'przypnij lub odepnij dla wszystkich projektów (sejf zachowuje się wtedy jak domyślny)',
+    'every project': 'wszystkie projekty',
 }
+
