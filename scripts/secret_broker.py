@@ -75,7 +75,9 @@ AUDIT_FILE = STATE_DIR / "audit.jsonl"
 NO_FILE_STATE = STATE_DIR / "no_file.json"
 SETTINGS_FILE = STATE_DIR / "settings.json"
 PROGRAMS_FILE = STATE_DIR / "programs.json"
-SEALED_FILES = (APPROVALS_FILE, DAY_APPROVALS_FILE, SETTINGS_FILE, PROGRAMS_FILE)
+VAULTS_FILE = STATE_DIR / "vaults.json"
+BINDINGS_FILE = STATE_DIR / "bindings.json"
+SEALED_FILES = (APPROVALS_FILE, DAY_APPROVALS_FILE, SETTINGS_FILE, PROGRAMS_FILE, VAULTS_FILE, BINDINGS_FILE)
 MODES = {"prompt": tr("Ask in a window"), "notify": tr("Notify only")}
 TRAY_MUTEX = r"Local\secret-broker-tray"
 NO_FILE_TAG = "no-file"
@@ -90,7 +92,7 @@ STANDARD_FIELDS = {"password": "password", "username": "username", "url": "url",
 VAULT_PROVIDER = None
 DIALOG_PARENT = None
 REMOTE: dict | None = None
-FORWARDED = ("list", "get", "set", "ask", "delete", "forget", "approvals", "mode", "cache")
+FORWARDED = ("list", "get", "set", "ask", "delete", "forget", "approvals", "mode", "cache", "vault", "migrate")
 # Tray only: the key (kept inside the vault) that signs approvals and settings while the password is Hello-protected.
 STATE_KEY: bytes | None = None
 _LAST_MAC: dict[str, str] = {}
@@ -569,6 +571,60 @@ def dialog_mode(scope: str, project: str | None, write: bool = False) -> bool:
     return result["ok"]
 
 
+def dialog_vault(action: str, vault_id: str, description: str, project: str | None, detail: str = "") -> bool:
+    """Confirms a change that widens access: adding a vault, binding one to a project, copying entries into one."""
+    result = {"ok": False}
+    heads = {"add": tr("Add a vault?"), "bind": tr("Use this vault in the project?"), "migrate": tr("Copy entries to another vault?")}
+    d = _Dialog("forget", tr("Secret broker — vaults"), heads.get(action, action), f"secret-broker vault {action}", project)
+    d.section(tr("VAULT"))
+    row = d.tk.Frame(d.body, bg=BG)
+    row.pack(anchor="w", pady=(0, d.px(6)))
+    d.tk.Label(row, text=vault_id, font=(MONO, 13, "bold"), bg=BG, fg=FG).pack(side="left")
+    d.note(description)
+    if action == "bind":
+        d.section(tr("WHAT HAPPENS"))
+        d.note(tr("The agent working in this project sees this vault's entry names (as {vault}:Group/Title) and can ask for "
+                  "their values; every value still needs your approval.", vault=vault_id))
+    if detail:
+        d.section(tr("WHAT HAPPENS"))
+        d.note(detail)
+    d.tk.Label(d.body, text=tr("This was requested from the command line, possibly by an agent."), font=(FONT, 9), bg=BG,
+               fg=MUTED).pack(anchor="w", pady=(d.px(4), 0))
+
+    def pick(ok: bool):
+        result["ok"] = ok
+        d.root.destroy()
+
+    cancel = d.button(tr("Cancel"), lambda: pick(False), side="left")
+    yes = d.button(tr("Confirm"), lambda: pick(True), primary=True)
+    d.root.bind("<Escape>", lambda _e: pick(False))
+    d.root.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+    d.arm_after_delay(yes)
+    d.run(cancel)
+    return result["ok"]
+
+
+def dialog_code(account: str, project: str | None) -> str | None:
+    result = {"code": None}
+    d = _Dialog("unlock", tr("Secret broker — two-step login"), tr("Enter the code from your authenticator app"), account, project)
+    d.section(tr("CODE"))
+    var = d.tk.StringVar()
+    entry = d.tk.Entry(d.body, textvariable=var, width=12, font=(MONO, 16), relief="flat", bg=FOOTER_BG, fg=FG,
+                       insertbackground=FG, highlightthickness=1, highlightbackground=BORDER, highlightcolor=d.t["accent"])
+    entry.pack(anchor="w", ipady=d.px(5), pady=(0, d.px(8)))
+
+    def ok():
+        result["code"] = var.get().strip().replace(" ", "") or None
+        d.root.destroy()
+
+    d.button(tr("Log in"), ok, primary=True)
+    d.button(tr("Cancel"), d.root.destroy)
+    d.root.bind("<Return>", lambda _e: ok())
+    d.root.bind("<Escape>", lambda _e: d.root.destroy())
+    d.run(entry)
+    return result["code"]
+
+
 def dialog_forget(vault: str, project: str, reason: str) -> tuple[bool, str]:
     result = {"ok": False}
     d = _Dialog("forget", tr("Secret broker — forget the password"), tr("Forget the vault password?"), "secret-broker forget", project)
@@ -695,7 +751,8 @@ def _kr_del(user: str) -> None:
     _advapi.CredDeleteW(_target(user), _CRED_TYPE_GENERIC, 0)
 
 
-def open_vault(project: str | None = None, for_write: bool = False, interactive: bool = True):
+def open_vault(project: str | None = None, for_write: bool = False, interactive: bool = True, path: Path | None = None,
+               keyfile=None, label: str | None = None):
     """Cached transformed key first (skips Argon2); it goes stale whenever KeePassXC re-saves with a new salt.
 
     for_write needs the real password: pykeepass saving a vault opened only by transformed_key writes an unopenable file.
@@ -703,16 +760,19 @@ def open_vault(project: str | None = None, for_write: bool = False, interactive:
     from pykeepass import PyKeePass
     from pykeepass.exceptions import CredentialsError
 
-    if not KDBX_PATH.exists():
-        raise Locked(tr("Vault file not found: {path}. Create it with: secret-broker init", path=KDBX_PATH))
-    if VAULT_PROVIDER is not None and protected():
+    default = path is None or Path(path) == KDBX_PATH
+    vault = KDBX_PATH if default else Path(path)
+    keyfile = KEYFILE if default else keyfile
+    if not vault.exists():
+        raise Locked(tr("Vault file not found: {path}. Create it with: secret-broker init", path=vault))
+    if default and VAULT_PROVIDER is not None and protected():
         return VAULT_PROVIDER(for_write)
-    if protected():
+    if default and protected():
         # Protection was turned on while this command waited in a window.
         raise Locked(tr("Windows Hello protection was just turned on; run the command again."))
 
-    pw_user = str(KDBX_PATH)
-    tk_user = f"{KDBX_PATH}#transformed_key"
+    pw_user = str(vault)
+    tk_user = f"{vault}#transformed_key"
 
     def remember_tkey(kp):
         _kr_set(tk_user, base64.b64encode(kp.transformed_key).decode())
@@ -720,14 +780,14 @@ def open_vault(project: str | None = None, for_write: bool = False, interactive:
     tkey = None if for_write else _kr_get(tk_user)
     if tkey:
         try:
-            return PyKeePass(str(KDBX_PATH), transformed_key=base64.b64decode(tkey))
+            return PyKeePass(str(vault), transformed_key=base64.b64decode(tkey))
         except CredentialsError:
             _kr_del(tk_user)
 
     stored = _kr_get(pw_user)
     if stored is not None:
         try:
-            kp = PyKeePass(str(KDBX_PATH), password=stored, keyfile=KEYFILE)
+            kp = PyKeePass(str(vault), password=stored, keyfile=keyfile)
             remember_tkey(kp)
             return kp
         except CredentialsError:
@@ -737,12 +797,12 @@ def open_vault(project: str | None = None, for_write: bool = False, interactive:
         raise Locked(tr("The vault is locked; run any secret-broker command to unlock it."))
     error = ""
     for _ in range(3):
-        res = dialog_password(str(KDBX_PATH), error, project)
+        res = dialog_password(label or str(vault), error, project)
         pw = res.get("password")
         if pw is None:
             raise Locked(tr("The user did not unlock the vault."))
         try:
-            kp = PyKeePass(str(KDBX_PATH), password=pw, keyfile=KEYFILE)
+            kp = PyKeePass(str(vault), password=pw, keyfile=keyfile)
         except CredentialsError:
             error = tr("Wrong password, try again.")
             continue
@@ -768,22 +828,24 @@ def save_vault(kp):
     """Write to a temp file, prove it opens, keep a .bak, then swap; refresh the cached key (new salt)."""
     from pykeepass import PyKeePass
 
-    fd, name = tempfile.mkstemp(dir=KDBX_PATH.parent, prefix=KDBX_PATH.name, suffix=".tmp")
+    target = Path(kp.filename)
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix=".tmp")
     os.close(fd)
     tmp = Path(name)
     kp.save(str(tmp))
     fresh = PyKeePass(str(tmp), password=kp.password, keyfile=kp.keyfile)
-    if KDBX_PATH.exists():
-        shutil.copy2(KDBX_PATH, KDBX_PATH.with_name(KDBX_PATH.name + ".bak"))
-    _swap(tmp, KDBX_PATH)
+    if target.exists():
+        shutil.copy2(target, target.with_name(target.name + ".bak"))
+    _swap(tmp, target)
+    fresh.filename = str(target)
     if BACKUP_TASK:
         try:
             subprocess.Popen(["schtasks", "/run", "/tn", BACKUP_TASK], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
             pass
-    tk_user = f"{KDBX_PATH}#transformed_key"
-    if _kr_get(str(KDBX_PATH)) is not None:
+    tk_user = f"{target}#transformed_key"
+    if _kr_get(str(target)) is not None:
         _kr_set(tk_user, base64.b64encode(fresh.transformed_key).decode())
     else:
         _kr_del(tk_user)
@@ -1388,19 +1450,33 @@ def refuse(msg: str, comment: str) -> int:
 
 
 def cmd_list(args) -> int:
+    import vaults
     project = project_root(_cwd())
+    reg = vaults.registry()
+    rows, shown = [], {}
     try:
-        entries = vault_entries(open_vault(project))
+        ids = [vaults.DEFAULT] + vaults.bound(project)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
-    rows = []
-    for n, e in sorted(entries.items()):
-        grant = approval(project, n)
-        rows.append({"name": n, "fields": entry_fields(e), "approved_for_project": grant is not None, "approval": grant,
-                     "no_file": is_no_file(e)})
-    remember_no_file(names=[r["name"] for r in rows if r["no_file"]])
+    for vid in ids:
+        try:
+            entries = vaults.store_for(vid, reg[vid]).load(project)
+        except Locked as e:
+            if vid == vaults.DEFAULT:
+                return fail(str(e), EXIT_LOCKED)
+            print(tr("Vault {vault} skipped: {error}", vault=vid, error=e), file=sys.stderr)
+            continue
+        shown[vid] = vaults.describe(reg[vid])
+        for n, e in sorted(entries.items()):
+            key = n if vid == vaults.DEFAULT else f"{vid}:{n}"
+            grant = approval(project, key)
+            rows.append({"name": key, "fields": entry_fields(e), "approved_for_project": grant is not None, "approval": grant,
+                         "no_file": is_no_file(e)})
+    # Names from vaults that were not read this time keep their no-file mark.
+    kept = {n for n in load_no_file()["names"] if (vaults.split(n)[0] or vaults.DEFAULT) not in shown}
+    remember_no_file(names=sorted({r["name"] for r in rows if r["no_file"]} | kept))
     if args.json:
-        print(json.dumps({"project": project, "secrets": rows}, ensure_ascii=False, indent=1))
+        print(json.dumps({"project": project, "vaults": shown, "secrets": rows}, ensure_ascii=False, indent=1))
     else:
         for r in rows:
             mark = (f"  [{r['approval']}]" if r["approval"] else "") + (f"  [{NO_FILE_TAG}]" if r["no_file"] else "")
@@ -1409,43 +1485,48 @@ def cmd_list(args) -> int:
 
 
 def cmd_get(args) -> int:
-    project = project_root(_cwd())
+    import vaults
     import vault_cache
-    hit, entry = (False, None) if VAULT_PROVIDER is not None else vault_cache.cached_entry(args.name)
+    project = project_root(_cwd())
+    target = vaults.resolve(args.name)
+    name = target.key
+    hit, entry = (False, None) if VAULT_PROVIDER is not None or target.vault != vaults.DEFAULT else vault_cache.cached_entry(name)
     if not hit:
         try:
-            entry = vault_entries(open_vault(project)).get(args.name)
+            entry = target.store().load(project).get(target.name)
         except Locked as e:
             return fail(str(e), EXIT_LOCKED)
     if entry is None:
-        return fail(tr("No secret '{name}'. Use: secret-broker list", name=args.name), EXIT_NOT_FOUND)
+        return fail(tr("No secret '{name}'. Use: secret-broker list", name=name), EXIT_NOT_FOUND)
     value = entry_value(entry, args.field)
     if value is None:
-        return fail(tr("Secret '{name}' has no field '{field}'. Available: {fields}", name=args.name, field=args.field, fields=', '.join(entry_fields(entry))), EXIT_NOT_FOUND)
+        return fail(tr("Secret '{name}' has no field '{field}'. Available: {fields}", name=name, field=args.field, fields=', '.join(entry_fields(entry))), EXIT_NOT_FOUND)
 
     no_file = is_no_file(entry)
     if no_file:
-        target = _stdout_file()
-        if target and not disposable_path(target):
-            audit(project=project, secret=args.name, field=args.field, decision="blocked-file", target=target)
-            return fail(tr("'{name}' is tagged {tag}: it may not be redirected to a file ({target}). Keep it in a variable or pass it straight to a process.", name=args.name, tag=NO_FILE_TAG, target=target), EXIT_FORBIDDEN)
+        target_file = _stdout_file()
+        if target_file and not disposable_path(target_file):
+            audit(project=project, secret=name, field=args.field, decision="blocked-file", target=target_file)
+            return fail(tr("'{name}' is tagged {tag}: it may not be redirected to a file ({target}). Keep it in a variable or pass it straight to a process.", name=name, tag=NO_FILE_TAG, target=target_file), EXIT_FORBIDDEN)
 
-    if approval(project, args.name):
-        audit(project=project, secret=args.name, field=args.field, decision="remembered")
-    elif project_mode(project) == "notify" and ensure_tray():
-        audit(project=project, secret=args.name, field=args.field, decision="notified", reason=args.reason or "")
+    # Notify mode covers the vaults the project uses; a secret from any other vault always opens a window.
+    in_project = target.vault == vaults.DEFAULT or target.vault in vaults.bound(project, interactive=False)
+    if approval(project, name):
+        audit(project=project, secret=name, field=args.field, decision="remembered")
+    elif in_project and project_mode(project) == "notify" and ensure_tray():
+        audit(project=project, secret=name, field=args.field, decision="notified", reason=args.reason or "")
     else:
-        choice, comment = dialog_approve(args.name, args.field, project, args.reason or "", no_file)
-        audit(project=project, secret=args.name, field=args.field, decision=choice, reason=args.reason or "", comment=comment)
+        choice, comment = dialog_approve(name, args.field, project, args.reason or "", no_file)
+        audit(project=project, secret=name, field=args.field, decision=choice, reason=args.reason or "", comment=comment)
         if choice == "deny":
             return refuse(tr("The user denied access to the secret."), comment)
         if choice == "always":
-            grant_always(project, args.name)
+            grant_always(project, name)
         elif choice == "day":
-            grant_day(project, args.name)
+            grant_day(project, name)
     if no_file:
-        remember_no_file(value=(args.name, value))
-        print(tr("NOTE: '{name}' is tagged {tag}. Keep it only in a variable/process; do not write it to .env, configs, scripts or other files (exception: a git-ignored file in a temporary worktree).", name=args.name, tag=NO_FILE_TAG), file=sys.stderr)
+        remember_no_file(value=(name, value))
+        print(tr("NOTE: '{name}' is tagged {tag}. Keep it only in a variable/process; do not write it to .env, configs, scripts or other files (exception: a git-ignored file in a temporary worktree).", name=name, tag=NO_FILE_TAG), file=sys.stderr)
     sys.stdout.write(value)
     if _tty():
         sys.stdout.write("\n")
@@ -1461,7 +1542,9 @@ def generate_password(length: int) -> str:
 
 
 def cmd_set(args) -> int:
-    parts = [p for p in args.name.split("/") if p]
+    import vaults
+    target = vaults.resolve(args.name)
+    parts = [p for p in target.name.split("/") if p]
     if not parts:
         return fail(tr("Give an entry name, e.g. Hosting/Database."), EXIT_NOT_FOUND)
     if args.field.lower() == "title":
@@ -1500,18 +1583,18 @@ def cmd_set(args) -> int:
         if target and not disposable_path(target):
             return fail(tr("set --generate --no-file may not write to a file ({target}). Keep the value in a variable.", target=target), EXIT_FORBIDDEN)
 
-    name = "/".join(parts)
     project = project_root(_cwd())
     try:
-        with file_lock("vault", DIALOG_TIMEOUT_S + 30):
-            return _set_locked(args, parts, name, project, changes)
+        with file_lock(vaults.lock_name(target.vault), DIALOG_TIMEOUT_S + 30):
+            return _set_locked(args, target, project, changes)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
 
 
-def _set_locked(args, parts, name, project, changes) -> int:
-    kp = open_vault(project, for_write=True)
-    entry = vault_entries(kp).get(name)
+def _set_locked(args, target, project, changes) -> int:
+    name = target.key
+    store = target.store()
+    entry = store.load(project, for_write=True).get(target.name)
     locked = entry is not None and is_no_file(entry)
     for ch in changes:
         old = entry_value(entry, ch["field"]) if entry is not None else None
@@ -1539,19 +1622,11 @@ def _set_locked(args, parts, name, project, changes) -> int:
     if entry is None:
         # Grants left behind by an earlier entry of this name must not pass to a new secret.
         drop_secret_state(name)
-        entry = kp.add_entry(ensure_group(kp, parts[:-1]), parts[-1], "", "")
-    else:
-        entry.save_history()
-    for ch in changes:
-        set_field(entry, ch["field"], ch["value"], ch["sensitive"])
-    if tag:
-        entry.tags = (entry.tags or []) + [NO_FILE_TAG]
-    entry.touch(modify=True)
-    save_vault(kp)
+    store.write(target.name, [(ch["field"], ch["value"], ch["sensitive"]) for ch in changes], tag)
     if opts["always"]:
         grant_always(project, name)
     if opts["no_file"]:
-        secret = next((c["value"] for c in changes if c["sensitive"]), None) or entry_value(entry, args.field)
+        secret = next((c["value"] for c in changes if c["sensitive"]), None) or (entry_value(entry, args.field) if entry else None)
         remember_no_file(names=sorted(set(load_no_file()["names"]) | {name}), value=(name, secret) if secret else None)
     extras = ([NO_FILE_TAG] if opts["no_file"] else []) + ([tr("always in this project")] if opts["always"] else [])
     print(tr("Saved {name}: {fields}", name=name, fields=', '.join(c['field'] for c in changes) or 'tags')
@@ -1564,7 +1639,9 @@ def _set_locked(args, parts, name, project, changes) -> int:
 
 
 def cmd_ask(args) -> int:
-    parts = [p for p in args.name.split("/") if p]
+    import vaults
+    target = vaults.resolve(args.name)
+    parts = [p for p in target.name.split("/") if p]
     if not parts:
         return fail(tr("Give an entry name, e.g. Hosting/Database."), EXIT_NOT_FOUND)
     fields = list(dict.fromkeys(args.field or ["password"]))
@@ -1586,21 +1663,21 @@ def cmd_ask(args) -> int:
         if target and not disposable_path(target):
             return fail(tr("ask --print may not write to a file ({target}). Keep the value in a variable.", target=target), EXIT_FORBIDDEN)
 
-    name = "/".join(parts)
     project = project_root(_cwd())
     try:
-        with file_lock("vault", DIALOG_TIMEOUT_S + 30):
-            return _ask_locked(args, parts, name, project, fields, attrs)
+        with file_lock(vaults.lock_name(target.vault), DIALOG_TIMEOUT_S + 30):
+            return _ask_locked(args, target, project, fields, attrs)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
 
 
-def _ask_locked(args, parts, name, project, fields, attrs) -> int:
+def _ask_locked(args, target, project, fields, attrs) -> int:
+    name = target.key
     for key in [*fields, *[k for k, _v in attrs]]:
         if not valid_field_name(key):
             return fail(tr("The field name {key} has characters that are not allowed.", key=repr(key)), EXIT_NOT_FOUND)
-    kp = open_vault(project, for_write=True)
-    entry = vault_entries(kp).get(name)
+    store = target.store()
+    entry = store.load(project, for_write=True).get(target.name)
     locked = entry is not None and is_no_file(entry)
     res, comment = dialog_ask(name, fields, project, args.reason, args.username if args.username is not None else (entry and entry.username) or "",
                      args.url if args.url is not None else (entry and entry.url) or "", attrs, entry is not None,
@@ -1613,20 +1690,12 @@ def _ask_locked(args, parts, name, project, fields, attrs) -> int:
 
     if entry is None:
         drop_secret_state(name)
-        entry = kp.add_entry(ensure_group(kp, parts[:-1]), parts[-1], "", "")
-    else:
-        entry.save_history()
-    for f, val in res["values"].items():
-        set_field(entry, f, val, True)
+    values = [(f, val, True) for f, val in res["values"].items()]
     for field, val in (("username", res["username"]), ("url", res["url"])):
-        if val or entry_value(entry, field):
-            set_field(entry, field, val, False)
-    for key, val in attrs:
-        set_field(entry, key, val, False)
-    if res["no_file"] and not locked:
-        entry.tags = (entry.tags or []) + [NO_FILE_TAG]
-    entry.touch(modify=True)
-    save_vault(kp)
+        if val or (entry is not None and entry_value(entry, field)):
+            values.append((field, val, False))
+    values += [(key, val, False) for key, val in attrs]
+    store.write(target.name, values, bool(res["no_file"] and not locked))
     if res["always"]:
         grant_always(project, name)
     get_hint = " ".join(f'secret-broker get "{name}"' + (f" --field {f}" if f != "password" else "") for f in fields[:1])
@@ -1750,25 +1819,142 @@ def cmd_forget(args) -> int:
 
 def cmd_delete(args) -> int:
     """Always asks in a window: neither notify mode nor a standing approval covers destroying an entry."""
-    name = "/".join(p for p in args.name.split("/") if p)
+    import vaults
+    target = vaults.resolve(args.name)
+    name = target.key
     project = project_root(_cwd())
     try:
-        with file_lock("vault", DIALOG_TIMEOUT_S + 30):
-            kp = open_vault(project, for_write=True)
-            entry = vault_entries(kp).get(name)
+        with file_lock(vaults.lock_name(target.vault), DIALOG_TIMEOUT_S + 30):
+            store = target.store()
+            entry = store.load(project, for_write=True).get(target.name)
             if entry is None:
                 return fail(tr("No secret '{name}'. Use: secret-broker list", name=name), EXIT_NOT_FOUND)
             ok, comment = dialog_delete(name, entry_fields(entry), project, args.reason)
             audit(project=project, action="delete", secret=name, decision="ok" if ok else "deny", reason=args.reason, comment=comment)
             if not ok:
                 return refuse(tr("The user refused the deletion."), comment)
-            trash_entry(kp, entry)
-            save_vault(kp)
+            store.trash(target.name)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
     drop_secret_state(name)
     print(tr("Moved {name} to the Recycle Bin.", name=name), file=sys.stderr)
     return 0
+
+
+def cmd_vault(args) -> int:
+    """Adding a vault or binding one to a project widens access, so it opens a window; removing and unbinding do not."""
+    import vaults
+    project = project_root(args.project or _cwd())
+    reg = vaults.registry()
+    if args.action == "add":
+        if not args.id or not vaults.ID_RE.match(args.id) or args.id == vaults.DEFAULT:
+            return fail(tr("A vault id has 1-32 lowercase letters, digits, - or _, and is not 'default'."), EXIT_NOT_FOUND)
+        if args.id in reg:
+            return fail(tr("Vault {vault} already exists; remove it first.", vault=args.id), EXIT_NOT_FOUND)
+        if args.kdbx:
+            spec = {"type": "kdbx", "path": str(Path(args.kdbx).expanduser().resolve()), "keyfile": args.keyfile or None}
+        else:
+            spec = {"type": "bitwarden", "server": (args.server or "").rstrip("/"), "email": args.email or "",
+                    "organization": args.org or "", "collection": args.collection or ""}
+        spec["label"] = args.label or args.id
+        if not vaults._valid_spec(spec):
+            return fail(tr("Give --kdbx PATH, or --server https://... --email --org --collection."), EXIT_NOT_FOUND)
+        if not dialog_vault("add", args.id, vaults.describe(spec), None):
+            audit(action="vault-add", vault=args.id, decision="deny")
+            return fail(tr("The vault was not added."), EXIT_DENIED)
+        reg[args.id] = spec
+        vaults.save_registry(reg)
+        audit(action="vault-add", vault=args.id, decision="ok", where=vaults.describe(spec))
+    elif args.action == "remove":
+        if args.id not in reg or args.id == vaults.DEFAULT:
+            return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
+        reg.pop(args.id)
+        vaults.save_registry(reg)
+        with state_lock():
+            data = vaults.bindings()
+            for b in data.values():
+                b["vaults"] = [v for v in b["vaults"] if v != args.id]
+            vaults._save_bindings(data)
+        audit(action="vault-remove", vault=args.id, decision="ok")
+    elif args.action == "bind":
+        if args.id not in reg or args.id == vaults.DEFAULT:
+            return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
+        if args.id not in vaults.bound(project, interactive=False):
+            ok = dialog_vault("bind", args.id, vaults.describe(reg[args.id]), project)
+            audit(project=project, action="vault-bind", vault=args.id, decision="ok" if ok else "deny")
+            if not ok:
+                return fail(tr("The vault was not bound to the project."), EXIT_DENIED)
+            vaults.bind(project, args.id)
+    elif args.action == "unbind":
+        vaults.bind(project, args.id, on=False)
+        audit(project=project, action="vault-unbind", vault=args.id, decision="ok")
+    elif args.action == "logout":
+        if args.id not in reg or reg[args.id]["type"] != "bitwarden":
+            return fail(tr("No Bitwarden vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
+        vaults.forget_account(reg[args.id])
+        audit(action="vault-logout", vault=args.id, decision="ok")
+    reg = vaults.registry()
+    here = vaults.bound(project, interactive=False)
+    out = {"project": project, "vaults": {k: {**v, "where": vaults.describe(v), "in_project": k == vaults.DEFAULT or k in here}
+                                          for k, v in reg.items()}}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _all_values(entry) -> list[tuple[str, str, bool]]:
+    out = [(f, getattr(entry, attr), f == "password") for f, attr in STANDARD_FIELDS.items() if getattr(entry, attr)]
+    for k, v in (entry.custom_properties or {}).items():
+        try:
+            sensitive = bool(entry.is_custom_property_protected(k))
+        except AttributeError:
+            sensitive = True
+        out.append((k, v if v is not None else "", sensitive))
+    return out
+
+
+def cmd_migrate(args) -> int:
+    """Copies entries between vaults (the originals stay) and moves their approvals to the new names."""
+    import vaults
+    reg = vaults.registry()
+    src_id, dst_id = args.source, args.to
+    if src_id not in reg or dst_id not in reg or src_id == dst_id:
+        return fail(tr("Give two different registered vaults."), EXIT_NOT_FOUND)
+    prefix = "/".join(p for p in (args.prefix or "").split("/") if p)
+    project = project_root(_cwd())
+    try:
+        with file_lock(vaults.lock_name(src_id), DIALOG_TIMEOUT_S + 30), file_lock(vaults.lock_name(dst_id), DIALOG_TIMEOUT_S + 30):
+            src, dst = vaults.store_for(src_id, reg[src_id]), vaults.store_for(dst_id, reg[dst_id])
+            entries = {n: e for n, e in src.load(project).items() if not prefix or n == prefix or n.startswith(prefix + "/")}
+            existing = dst.load(project, for_write=True)
+            todo = {n: e for n, e in entries.items() if n not in existing}
+            skipped = sorted(set(entries) - set(todo))
+            key = lambda vid, n: n if vid == vaults.DEFAULT else f"{vid}:{n}"
+            report = {"from": src_id, "to": dst_id, "prefix": prefix, "copy": sorted(todo), "skipped_existing": skipped}
+            if args.dry_run or not todo:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return 0
+            detail = tr("{count} entries from {source} ({prefix}) will be copied, with their current values only (not their "
+                        "history). The originals stay where they are; approvals move to the new names.",
+                        count=len(todo), source=src_id, prefix=prefix or tr("all"))
+            if not dialog_vault("migrate", dst_id, vaults.describe(reg[dst_id]), project, detail):
+                audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="deny")
+                return fail(tr("Nothing was copied."), EXIT_DENIED)
+            for n, e in sorted(todo.items()):
+                dst.write(n, _all_values(e), is_no_file(e))
+            after = dst.load(project, for_write=True)
+            bad = [n for n, e in todo.items() if n not in after
+                   or {f: v for f, v, _s in _all_values(after[n])} != {f: v for f, v, _s in _all_values(e)}
+                   or is_no_file(after[n]) != is_no_file(e)]
+            for n in todo:
+                if n not in bad:
+                    rename_secret_state(key(src_id, n), key(dst_id, n))
+            report.update(copied=len(todo) - len(bad), mismatched=sorted(bad))
+            audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="ok", copied=len(todo) - len(bad),
+                  mismatched=len(bad))
+    except Locked as e:
+        return fail(str(e), EXIT_LOCKED)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return EXIT_NOT_FOUND if report["mismatched"] else 0
 
 
 WRITE_TO_FILE = re.compile(
@@ -1863,6 +2049,23 @@ def _forward(argv: list[str], cmd: str, with_stdin: bool) -> int:
     return int(resp.get("code", EXIT_LOCKED))
 
 
+def _needs_tray(args) -> bool:
+    """Bitwarden sessions live only in the tray, so a command that touches a Bitwarden vault runs there."""
+    import vaults
+    reg = vaults.registry()
+    remote = {k for k, v in reg.items() if v["type"] == "bitwarden"}
+    if not remote:
+        return False
+    if args.cmd in ("get", "set", "ask", "delete"):
+        return vaults.resolve(args.name).remote
+    if args.cmd == "list":
+        project = project_root(_cwd())
+        return bool(remote & ({*vaults.bound(project, interactive=False)} | {*vaults.requested(project)}))
+    if args.cmd == "migrate":
+        return bool(remote & {args.source, args.to})
+    return args.cmd == "vault" and args.action == "logout"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="secret-broker", description=tr("Vault: {path}", path=KDBX_PATH))
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1912,6 +2115,22 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("open", help=tr("open the Secrets window (browse, edit, unlock the vault)"))
     sub.add_parser("tray", help=tr("tray icon: mode, history, approvals"))
     sub.add_parser("guard-hook", help=tr("Claude Code PreToolUse hook: blocks writing no-file secrets to files"))
+    p_vault = sub.add_parser("vault", help=tr("list, add, remove, bind or unbind vaults (adding and binding open a window)"))
+    p_vault.add_argument("action", nargs="?", choices=["list", "add", "remove", "bind", "unbind", "logout"], default="list")
+    p_vault.add_argument("id", nargs="?")
+    p_vault.add_argument("--kdbx", metavar=tr("PATH"), help=tr("a .kdbx file"))
+    p_vault.add_argument("--keyfile", metavar=tr("PATH"))
+    p_vault.add_argument("--server", help=tr("Bitwarden/Vaultwarden server, https://..."))
+    p_vault.add_argument("--email")
+    p_vault.add_argument("--org", help=tr("organization name"))
+    p_vault.add_argument("--collection", help=tr("collection name"))
+    p_vault.add_argument("--label")
+    p_vault.add_argument("--project", metavar=tr("PATH"))
+    p_mig = sub.add_parser("migrate", help=tr("copy entries to another vault (confirmed in a window)"))
+    p_mig.add_argument("--from", dest="source", default="default")
+    p_mig.add_argument("--to", required=True)
+    p_mig.add_argument("--prefix", help=tr("only entries in this group, e.g. Panpower"))
+    p_mig.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -1923,7 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
 
     argv = sys.argv[1:] if argv is None else argv
     args = build_parser().parse_args(argv)
-    if args.cmd in FORWARDED and VAULT_PROVIDER is None and protected():
+    if args.cmd in FORWARDED and VAULT_PROVIDER is None and (protected() or _needs_tray(args)):
         return _forward(argv, args.cmd, args.cmd == "set" and args.stdin)
     return run(args)
 
@@ -1939,7 +2158,8 @@ def run(args) -> int:
         except Locked as e:
             return fail(str(e), EXIT_LOCKED)
     return {"list": cmd_list, "get": cmd_get, "set": cmd_set, "ask": cmd_ask, "init": cmd_init, "approvals": cmd_approvals, "forget": cmd_forget, "delete": cmd_delete,
-            "mode": cmd_mode, "cache": cmd_cache, "open": cmd_open, "tray": cmd_tray, "guard-hook": cmd_guard_hook}[args.cmd](args)
+            "mode": cmd_mode, "cache": cmd_cache, "open": cmd_open, "tray": cmd_tray, "guard-hook": cmd_guard_hook,
+            "vault": cmd_vault, "migrate": cmd_migrate}[args.cmd](args)
 
 
 if __name__ == "__main__":
