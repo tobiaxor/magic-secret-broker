@@ -142,7 +142,8 @@ class Session:
         self.user_id = ""
 
     def _request(self, method: str, path: str, body=None, form: dict | None = None, auth: bool = True):
-        headers = {"Accept": "application/json", "Device-Type": str(DEVICE_TYPE),
+        # Cloudflare's Browser Integrity Check answers urllib's default User-Agent with 403 (error 1010).
+        headers = {"Accept": "application/json", "Device-Type": str(DEVICE_TYPE), "User-Agent": "secret-broker",
                    "Bitwarden-Client-Name": "cli", "Bitwarden-Client-Version": "2026.10.0"}
         data = None
         if form is not None:
