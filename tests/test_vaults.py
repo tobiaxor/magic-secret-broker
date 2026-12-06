@@ -219,6 +219,10 @@ try:
     run(["set", "Move/two", "--stdin"], stdin=b"two-value")
     run(["set", "lb:Move/two", "--stdin"], stdin=b"two-value")
     sb.grant_always(str(project), "Move/one")
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    att = kpd.add_entry(sb.ensure_group(kpd, ["Move"]), "file", "u", "file-pw")
+    att.add_attachment(kpd.add_binary(b"payload"), "key.pem")
+    kpd.save()
     r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move", "--dry-run"])
     check("move dry run changes nothing", r["code"] == 0 and "Move/one" in vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None))
     r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])
@@ -226,6 +230,8 @@ try:
     left = vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None)
     check("move copies, verifies and trashes the originals", r["code"] == 0 and rep["moved"] == 2 and rep["copied"] == 1
           and "Move/one" not in left and "Move/two" not in left and "Hosting/db" in left)
+    check("an entry with attachments is neither copied nor moved", rep["skipped_attachments"] == ["Move/file"]
+          and "Move/file" in left and run(["get", "lb:Move/file"])["code"] == sb.EXIT_NOT_FOUND)
     check("moved entry readable under the new name with its approval", run(["get", "lb:Move/one"])["out"] == "one-value"
           and not dialogs and sb.has_always(str(project), "lb:Move/one") and not sb.has_always(str(project), "Move/one"))
     kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
