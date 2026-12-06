@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 import keeper
 import secret_broker as sb
 import vault_cache
+import vaults
 import vault_ui
 from secret_broker import tr
 
@@ -661,6 +662,8 @@ def main() -> int:
         pystray.MenuItem(tr("Vault cache in memory"), pystray.Menu(*[
             pystray.MenuItem(cache_label(h), set_cache(h), checked=is_cache(h), radio=True) for h in vault_cache.HOUR_CHOICES])),
         pystray.MenuItem(tr("Master password protected by Windows Hello"), toggle_hello, checked=lambda _it: sb.protected()),
+        pystray.MenuItem(tr("Lock Bitwarden vaults"), lambda _i, _it: calls.put(vaults._SESSIONS.clear),
+                         visible=lambda _it: any(v["type"] == "bitwarden" for v in vaults.registry().values())),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(tr("Quit"), quit_all),
     )

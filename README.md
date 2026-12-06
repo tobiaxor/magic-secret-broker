@@ -41,6 +41,8 @@ secret-broker cache [status|off|clear]               # in-memory vault cache (tu
 secret-broker init
 secret-broker forget [--reason "why"]                # remove the remembered master password
 secret-broker delete NAME [--reason "why"]           # move an entry to the Recycle Bin (always asks)
+secret-broker vault [list|add|remove|bind|unbind|logout] [ID] ...   # several vaults (adding and binding ask in a window)
+secret-broker migrate --to ID [--from ID] [--prefix GROUP] [--dry-run]  # copy entries to another vault (asks)
 ```
 
 The agent fetches a value inside the command that uses it, so it never sits in a file or a shell variable between calls:
@@ -126,6 +128,23 @@ Untick the menu item (one more Hello prompt) to move the password back to Creden
 
 Tag an entry `no-file` (the checkbox in the Secrets window's editor or in the `set`/`ask` windows) when its value must never be written to a file. `get` refuses to redirect it to a file (exit 4) and the `guard-hook` subcommand, installed as a Claude Code `PreToolUse` hook (matcher `Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell`), blocks file writes and redirecting shell commands that contain such a value. The hook stores only HMACs of values it has seen. Writes to the temp folder and to git-ignored files inside a temporary linked worktree are allowed.
 
+### Several vaults
+
+Besides the default vault (`vault` in the config), the broker can use more vaults: other `.kdbx` files and collections on a Bitwarden or Vaultwarden server.
+
+```bash
+secret-broker vault add lionbridge --kdbx "D:/Work/lionbridge.kdbx"
+secret-broker vault add panpower --server https://vault.example.com --email me@example.com --org Panpower --collection afro
+secret-broker vault bind panpower          # in the project directory
+```
+
+- **Names.** Entries outside the default vault are always named `vault:Group/Title` (`panpower:Hosting/db`), so a project vault can never shadow an entry of the default vault. Approvals, `no-file` and notification choices are kept per full name.
+- **Adding and binding ask in a window**, because an agent could run them; `remove`, `unbind` and `logout` do not. A repository may ask for its vault with a `.secret-broker.json` file (`{"vault": "panpower"}`): the first command in that project shows the binding window, and a refusal is remembered. The file can only ask for a vault you registered.
+- **Which vaults a project sees.** `list` shows the default vault and the vaults bound to the project. Any vault can still be read by its full name, but notify-only mode covers only the default and the bound vaults: a secret from another vault always opens a window.
+- **Bitwarden / Vaultwarden.** The broker is its own client (no `bw` CLI, no `bw serve`): it derives the keys from your master password, decrypts in the tray process only, and keeps the decrypted entries there for up to 20 seconds between syncs (the last sync answers reads while the server is unreachable). A vault is one collection of one organization; entry names are the item names. `no-file` is a boolean custom field `secret-broker:no-file`; earlier values of fields other than the password are kept in a hidden field `secret-broker:history` (last 5), and the password itself in the item's password history. A save is refused if the item changed on the server since it was read, and an older copy of an item than one already seen is refused as a rollback. Two-step login works with an authenticator app (TOTP). The master password can be remembered like the `.kdbx` one (sealed with Windows Hello while that protection is on); **Lock Bitwarden vaults** in the tray menu drops the sessions, `vault logout ID` also forgets the remembered password.
+- **Managing them.** The Secrets window shows the default vault. Edit other `.kdbx` vaults in KeePassXC and Bitwarden vaults in Bitwarden's web vault or apps.
+- **Moving entries.** `migrate --from default --to panpower --prefix Panpower` copies the current values (not the history) of every entry in that group, checks every field on the target side, and moves approvals to the new names. The originals stay where they are until you delete them.
+
 ## Configuration
 
 `~/.claude/secret-broker/config.json` (all keys optional):
@@ -164,6 +183,8 @@ It is **not** a security boundary against an agent that runs arbitrary commands 
 - ask the vault cache's pipe for any entry while the cache is on (not with Hello protection), or, with administrator rights, read the decrypted values (and, while the Secrets window is unlocked, the master password) from the tray's memory.
 
 The tray denies other processes of your user access to its memory (read, write, debug, thread injection) and restarts itself outside the venv launcher, which would otherwise keep an open handle to it. That closes one door only: it matters when the master password is protected by Windows Hello or not remembered at all, and Python cannot wipe a secret from memory after use, so values may linger in the tray until it exits.
+
+With a Bitwarden or Vaultwarden vault, the server stores only ciphertext (entry names included), but it is a new dependency: while it is down, writes fail and reads use the tray's last sync. A server that withholds an item or serves an older copy than the tray saw this session is detected only for items the tray has already seen. Removing someone from an organization does not take back what they already decrypted: change the secrets themselves.
 
 The audit log and notifications are informational, not tamper-proof. `no-file` is a lint for mistakes: encoded, split or indirect writes are not detected. Approvals cover a whole entry (all its fields), not a single field. The reason text comes from the agent; read it critically, and never type your master password into an `ask` window.
 

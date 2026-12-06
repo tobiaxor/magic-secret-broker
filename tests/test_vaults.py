@@ -1,0 +1,305 @@
+"""Several vaults: a second .kdbx vault, project binding, and (when a test server is given) a Bitwarden collection.
+
+Run: <venv python> -E -s tests/test_vaults.py  (Windows; writes test entries to Credential Manager and removes them)
+Bitwarden part: set SB_TEST_VW_URL=https://127.0.0.1:8087 and SB_TEST_VW_CA=<CA file> for a throwaway Vaultwarden that
+allows sign-ups and many logins (docker run -e SIGNUPS_ALLOWED=true -e LOGIN_RATELIMIT_MAX_BURST=1000
+-e LOGIN_RATELIMIT_SECONDS=1 -e ROCKET_TLS=... vaultwarden/server); skipped otherwise.
+"""
+import base64, json, os, ssl, sys, tempfile, time, types, uuid
+from pathlib import Path
+
+work = Path(tempfile.mkdtemp(prefix="sbvaults-"))
+os.environ["SECRET_BROKER_KDBX"] = str(work / "default.kdbx")
+os.environ["SECRET_BROKER_STATE"] = str(work / "state")
+os.environ["SECRET_BROKER_LANG"] = "en"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from pykeepass import create_database
+
+import keeper
+import secret_broker as sb
+import vaults
+
+PW, PW2 = "default-pw-1", "second-pw-2"
+SECOND = work / "lionbridge.kdbx"
+project = work / "repo"
+project.mkdir()
+results, dialogs = [], []
+answers = {"approve": "once", "vault": True}
+
+
+def check(name, cond):
+    results.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name)
+
+
+def approve(secret, field, project, reason, no_file=False):
+    dialogs.append(("approve", secret))
+    return answers["approve"], ""
+
+
+def vault_dialog(action, vault_id, description, project, detail=""):
+    dialogs.append(("vault", action, vault_id))
+    return answers["vault"]
+
+
+sb.dialog_approve = approve
+sb.dialog_vault = vault_dialog
+sb.dialog_store = lambda secret, changes, project, reason, new, locked=False, nf=False, offer=True: (True, "", {"no_file": nf, "always": False})
+sb.dialog_delete = lambda secret, fields, project, reason: (True, "")
+sb.dialog_ask = lambda secret, fields, project, reason, username, url, attrs, existing, overwrite, locked, nf, to_agent, offer=True: (
+    {"values": {f: f"typed-{f}" for f in fields}, "username": username, "url": url, "no_file": nf, "always": False}, "")
+sb.dialog_password = lambda vault, error, project=None: {"password": None, "remember": False}
+sb.ensure_tray = lambda wait_s=3.0: True
+
+
+def agent():
+    return types.SimpleNamespace(agent={"name": "claude.exe"}, program={"name": "x.exe"}, id="id", name="x.exe", path="",
+                                 publisher="", command="", trail="")
+
+
+def run(argv, stdin=b""):
+    sb.VAULT_PROVIDER = lambda for_write: None
+    dialogs.clear()
+    r = keeper.run_command({"argv": argv, "cwd": str(project), "tty": False, "stdout_file": None, "caller": agent(),
+                            "stdin": base64.b64encode(stdin).decode()})
+    return r
+
+
+USERS = [str(sb.KDBX_PATH), f"{sb.KDBX_PATH}#transformed_key", str(SECOND), f"{SECOND}#transformed_key"]
+bw_spec = None
+try:
+    kp = create_database(str(sb.KDBX_PATH), password=PW)
+    kp.add_entry(kp.add_group(kp.root_group, "Hosting"), "db", "admin", "default-secret")
+    kp.save()
+    kp2 = create_database(str(SECOND), password=PW2)
+    e = kp2.add_entry(kp2.add_group(kp2.root_group, "Hosting"), "db", "lb-admin", "lionbridge-secret")
+    e.set_custom_property("host", "lb.example", protect=False)
+    e.set_custom_property("token", "lb-token", protect=True)
+    kp2.add_entry(kp2.root_group, "a:b", "x", "colon-name")
+    kp2.save()
+    sb._kr_set(USERS[0], PW)
+    sb._kr_set(USERS[2], PW2)
+
+    from pykeepass import PyKeePass
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    kpd.add_entry(kpd.root_group, "lb:clash", "x", "y")
+    kpd.save()
+    r = run(["vault", "add", "lb", "--kdbx", str(SECOND)])
+    check("add refused when default-vault names would clash", r["code"] == sb.EXIT_NOT_FOUND and "lb" not in vaults.registry())
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    kpd.delete_entry(kpd.find_entries(title="lb:clash", first=True))
+    kpd.save()
+    run(["vault", "add", "lb", "--kdbx", "../lionbridge.kdbx"])
+    check("relative path resolves against the caller's directory", vaults.registry().get("lb", {}).get("path") == str(SECOND.resolve()))
+    run(["vault", "remove", "lb"])
+    r = run(["vault", "add", "lb", "--kdbx", str(SECOND)])
+    check("add asks in a window", r["code"] == 0 and ("vault", "add", "lb") in dialogs)
+    answers["vault"] = False
+    r = run(["vault", "add", "other", "--kdbx", str(SECOND)])
+    check("add refused in the window is not saved", r["code"] == sb.EXIT_DENIED and "other" not in vaults.registry())
+    answers["vault"] = True
+    check("cannot replace the default vault", run(["vault", "add", "default", "--kdbx", str(SECOND)])["code"] == sb.EXIT_NOT_FOUND)
+    check("bitwarden spec needs https", run(["vault", "add", "x", "--server", "http://a", "--email", "a@b", "--org", "O",
+                                              "--collection", "C"])["code"] == sb.EXIT_NOT_FOUND)
+
+    r = run(["list", "--json"])
+    names = [s["name"] for s in json.loads(r["out"])["secrets"]]
+    check("unbound vault is not listed", names == ["Hosting/db"])
+
+    r = run(["get", "lb:Hosting/db"])
+    check("qualified get reads the second vault", r["code"] == 0 and r["out"] == "lionbridge-secret" and dialogs == [("approve", "lb:Hosting/db")])
+    check("bare name stays in the default vault", run(["get", "Hosting/db"])["out"] == "default-secret")
+    check("colon in a default-vault name is not a vault", vaults.resolve("a:b").vault == vaults.DEFAULT
+          and vaults.resolve("zz:Hosting/db").vault == vaults.DEFAULT)
+    check("plain and secret custom fields read", run(["get", "lb:Hosting/db", "--field", "host"])["out"] == "lb.example"
+          and run(["get", "lb:Hosting/db", "--field", "token"])["out"] == "lb-token")
+
+    answers["approve"] = "always"
+    run(["get", "lb:Hosting/db"])
+    answers["approve"] = "once"
+    r = run(["get", "lb:Hosting/db"])
+    check("approval is keyed by the qualified name", r["code"] == 0 and not dialogs and sb.has_always(str(project), "lb:Hosting/db")
+          and not sb.has_always(str(project), "Hosting/db"))
+    r = run(["get", "Hosting/db"])
+    check("approval in one vault does not open the other", dialogs == [("approve", "Hosting/db")])
+
+    (project / vaults.PROJECT_FILE).write_text(json.dumps({"vault": "lb"}), encoding="utf-8")
+    answers["vault"] = False
+    r = run(["list", "--json"])
+    check("project request asks once; declined stays unlisted", ("vault", "bind", "lb") in dialogs
+          and [s["name"] for s in json.loads(r["out"])["secrets"]] == ["Hosting/db"])
+    r = run(["list", "--json"])
+    check("declined request is not asked again", not dialogs)
+    answers["vault"] = True
+    r = run(["vault", "bind", "lb"])
+    check("explicit bind asks and binds", r["code"] == 0 and ("vault", "bind", "lb") in dialogs and vaults.bound(str(project), False) == ["lb"])
+    r = run(["list", "--json"])
+    listed = {s["name"]: s for s in json.loads(r["out"])["secrets"]}
+    check("bound vault listed with prefix", set(listed) == {"Hosting/db", "lb:Hosting/db", "lb:a:b"} and listed["lb:Hosting/db"]["approval"])
+
+    sb.set_mode("notify", str(project))
+    sb.revoke(str(project), "lb:Hosting/db")
+    r = run(["get", "lb:Hosting/db"])
+    check("notify mode covers a bound vault", r["code"] == 0 and not dialogs)
+    run(["vault", "unbind", "lb"])
+    r = run(["get", "lb:Hosting/db"])
+    check("notify mode does not cover an unbound vault", dialogs == [("approve", "lb:Hosting/db")])
+    sb.set_mode(None, str(project))
+    run(["vault", "bind", "lb"])
+
+    sb.set_mode("notify", None, write=True)
+    run(["vault", "unbind", "lb"])
+    stored = []
+    real_store = sb.dialog_store
+    sb.dialog_store = lambda *a, **k: (stored.append(a[0]), real_store(*a, **k))[1]
+    run(["set", "lb:Svc/other", "--stdin"], stdin=b"v")
+    check("notify-mode saving does not cover an unbound vault", stored == ["lb:Svc/other"])
+    sb.dialog_store = real_store
+    run(["vault", "bind", "lb"])
+    check("reserved field names are refused", run(["set", "lb:Svc/other", "--attr", "secret-broker:no-file=false"])["code"] == sb.EXIT_NOT_FOUND
+          and run(["ask", "lb:Svc/other", "--field", "Secret-Broker:history"])["code"] == sb.EXIT_NOT_FOUND)
+    r = run(["set", "lb:Svc/api", "--stdin", "--username", "svc"], stdin=b"new-value\n")
+    check("set writes into the named vault", r["code"] == 0 and "Svc/api" in vaults.store_for("lb", vaults.registry()["lb"]).load(None)
+          and "Svc/api" not in vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None))
+    r = run(["set", "lb:Svc/api", "--stdin"], stdin=b"second\n")
+    from pykeepass import PyKeePass
+    hist = PyKeePass(str(SECOND), password=PW2).find_entries(title="api", first=True).history
+    check("overwrite keeps history in the second vault", r["code"] == 0 and len(hist) == 1 and hist[0].password == "new-value")
+    r = run(["ask", "lb:Svc/typed", "--field", "password"])
+    check("ask writes into the named vault", r["code"] == 0 and run(["get", "lb:Svc/typed"])["out"] == "typed-password")
+    r = run(["delete", "lb:Svc/typed"])
+    check("delete trashes in the named vault", r["code"] == 0 and run(["get", "lb:Svc/typed"])["code"] == sb.EXIT_NOT_FOUND)
+    sb.set_mode(None, None, write=True)
+
+    sb.grant_always(str(project), "lb:Hosting/db")
+    sb.grant_day(str(project), "lb:Hosting/db")
+    sb.grant_always(str(project), "Hosting/db")
+    run(["vault", "remove", "lb"])
+    check("remove drops the vault and its bindings", "lb" not in vaults.registry() and vaults.bound(str(project), False) == []
+          and run(["get", "lb:Hosting/db"])["code"] == sb.EXIT_NOT_FOUND)
+    check("remove drops only that vault's approvals", sb.approval(str(project), "lb:Hosting/db") is None
+          and sb.has_always(str(project), "Hosting/db"))
+    sb.revoke(str(project), "Hosting/db")
+    check("revision order ignores trimmed zeros",
+          vaults._revision("2026-01-01T00:00:00.12Z") < vaults._revision("2026-01-01T00:00:00.1234567Z"))
+    run(["vault", "add", "lb", "--kdbx", str(SECOND)])
+
+    real_protected, sealed_user = sb.protected, "bw:hello-test@example.test"
+    USERS += [sealed_user, sealed_user + "#hello"]
+    try:
+        sb.protected = lambda: True
+        keeper.KEEPER.key, keeper.KEEPER.challenge, keeper.KEEPER.password = b"k" * 32, b"c" * 32, "unlocked"
+        vaults._remember(sealed_user, "sealed-value")
+        blob = sb._kr_get(sealed_user + "#hello") or ""
+        check("with Hello protection a Bitwarden password is sealed", sb._kr_get(sealed_user) is None and blob
+              and "sealed-value" not in blob and vaults._remembered(sealed_user) == "sealed-value")
+    finally:
+        sb.protected = real_protected
+        keeper.KEEPER.lock()
+
+    url, ca = os.environ.get("SB_TEST_VW_URL"), os.environ.get("SB_TEST_VW_CA")
+    if not url:
+        print("SKIP Bitwarden part (SB_TEST_VW_URL not set)")
+    else:
+        import bitwarden as bw
+        bw.SSL_CONTEXT = ssl.create_default_context(cafile=ca) if ca else None
+        email, bwpw = f"sbtest{uuid.uuid4().hex[:8]}@example.test", "bw-test-pass-123"
+        bw.register(url, email, bwpw, iterations=100000)
+        s = bw.Session(url, email, str(uuid.uuid4()))
+        s.login(bwpw)
+        s.sync()
+        org = s.create_organization("Panpower")
+        s.sync()
+        s.create_collection(org, "afro")
+        bw_spec = {"server": url, "email": email}
+        logins = []
+
+        def bw_password(vault, error, project=None):
+            logins.append((vault, error))
+            return {"password": bwpw, "remember": True}
+
+        sb.dialog_password = bw_password
+        r = run(["vault", "add", "pp", "--server", url, "--email", email, "--org", "Panpower", "--collection", "afro"])
+        check("bitwarden vault added", r["code"] == 0 and vaults.registry()["pp"]["type"] == "bitwarden")
+        check("bitwarden commands go to the tray", sb._needs_tray(sb.build_parser().parse_args(["get", "pp:X"]))
+              and not sb._needs_tray(sb.build_parser().parse_args(["get", "X"])))
+        run(["vault", "bind", "pp"])
+        sb.set_mode("notify", None, write=True)
+        r = run(["set", "pp:Hosting/api", "--stdin", "--username", "deploy", "--url", "https://api.example", "--attr", "host=h1",
+                 "--no-file"], stdin="zażółć-1".encode())
+        check("bitwarden set", r["code"] == 0 and logins and "remember" not in str(logins))
+        check("password remembered in Credential Manager", sb._kr_get(vaults._account(vaults.registry()["pp"])) == bwpw)
+        r = run(["get", "pp:Hosting/api"])
+        check("bitwarden get (non-ASCII)", r["code"] == 0 and r["out"] == "zażółć-1")
+        check("bitwarden fields", run(["get", "pp:Hosting/api", "--field", "username"])["out"] == "deploy"
+              and run(["get", "pp:Hosting/api", "--field", "url"])["out"] == "https://api.example"
+              and run(["get", "pp:Hosting/api", "--field", "host"])["out"] == "h1")
+        listed = {x["name"]: x for x in json.loads(run(["list", "--json"])["out"])["secrets"]}
+        check("bitwarden entries listed, no-file kept", listed.get("pp:Hosting/api", {}).get("no_file") is True
+              and "pp:Hosting/api" in sb.load_no_file()["names"])
+        r = run(["set", "pp:Hosting/api", "--stdin", "--attr", "host=h2"], stdin=b"second")
+        s.sync()
+        raw = next(c for c in s.sync()["ciphers"] if c.get("organizationId") == org)
+        k = s.item_key(raw)
+        fields = {bw.decrypt_str(k, f["name"]): bw.decrypt_str(k, f["value"]) for f in raw["fields"]}
+        hist = json.loads(fields[vaults.HISTORY_FIELD])
+        check("overwrite: password history + field history", r["code"] == 0 and bw.decrypt_str(k, raw["passwordHistory"][0]["password"]) == "zażółć-1"
+              and hist[0]["fields"] == {"host": "h1"} and fields["host"] == "h2")
+        st = vaults.BitwardenStore("pp", vaults.registry()["pp"])
+        st.load(None, for_write=True)
+        s.update_cipher(raw["id"], dict(raw, lastKnownRevisionDate=raw["revisionDate"]))
+        try:
+            st.write("Hosting/api", [("password", "x", True)], False)
+            stale = False
+        except sb.Locked:
+            stale = True
+        check("a change made meanwhile is not overwritten", stale)
+        vaults._SESSIONS.clear()
+        logins.clear()
+        r = run(["get", "pp:Hosting/api"])
+        check("remembered password unlocks without a window", r["code"] == 0 and not logins)
+        live = next(iter(vaults._SESSIONS.values()))
+        live.access_token, live.refresh_token, live.expires, live.synced = "bad", "bad", 0, (0.0, None)
+        r = run(["get", "pp:Hosting/api"])
+        check("expired tokens: logs in again", r["code"] == 0 and next(iter(vaults._SESSIONS.values())) is not live)
+        okey = s.key_for(org)
+        cols = [c["id"] for c in s.sync()["collections"] if c["organizationId"] == org and bw.decrypt_str(okey, c["name"]) == "afro"]
+        for _ in range(2):
+            s.create_cipher({"type": 1, "organizationId": org, "name": bw.encrypt(okey, "Dup/x"), "notes": None, "favorite": False,
+                             "reprompt": 0, "login": {"username": None, "password": bw.encrypt(okey, "d"), "uris": None},
+                             "fields": []}, cols)
+        next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
+        live_count = lambda: len([c for c in s.sync()["ciphers"] if not c.get("deletedDate")])
+        before = live_count()
+        r = run(["set", "pp:Dup/x", "--stdin"], stdin=b"overwrite")
+        check("duplicate names are not listed or overwritten", r["code"] == sb.EXIT_LOCKED
+              and "pp:Dup/x" not in run(["list"])["out"] and live_count() == before)
+        r = run(["delete", "pp:Hosting/api"])
+        check("bitwarden delete goes to trash", r["code"] == 0 and run(["get", "pp:Hosting/api"])["code"] == sb.EXIT_NOT_FOUND
+              and any(c.get("deletedDate") for c in s.sync()["ciphers"]))
+
+        answers["approve"] = "always"
+        run(["get", "lb:Hosting/db"])
+        answers["approve"] = "once"
+        r = run(["migrate", "--from", "lb", "--to", "pp", "--prefix", "Hosting"])
+        rep = json.loads(r["out"]) if r["out"].strip().startswith("{") else {}
+        check("migrate copies and verifies", r["code"] == 0 and rep.get("copied") == 1 and rep.get("mismatched") == [])
+        check("migrated values", run(["get", "pp:Hosting/db"])["out"] == "lionbridge-secret"
+              and run(["get", "pp:Hosting/db", "--field", "token"])["out"] == "lb-token")
+        check("approval moved to the new name", sb.has_always(str(project), "pp:Hosting/db") and not sb.has_always(str(project), "lb:Hosting/db"))
+        check("original stays in the source vault", "Hosting/db" in vaults.store_for("lb", vaults.registry()["lb"]).load(None))
+        r = run(["migrate", "--from", "lb", "--to", "pp", "--prefix", "Hosting"])
+        check("second migrate skips existing", r["code"] == 0 and json.loads(r["out"])["skipped_existing"] == ["Hosting/db"])
+        sb.set_mode(None, None, write=True)
+        run(["vault", "logout", "pp"])
+        check("logout forgets the account", sb._kr_get(vaults._account(vaults.registry()["pp"])) is None and not vaults._SESSIONS)
+finally:
+    for u in USERS:
+        sb._kr_del(u)
+    if bw_spec:
+        vaults.forget_account(bw_spec)
+
+failed = [n for n, ok in results if not ok]
+print(f"\n{len(results) - len(failed)}/{len(results)} passed; work dir {work}")
+sys.exit(1 if failed else 0)
