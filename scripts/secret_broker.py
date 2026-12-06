@@ -2041,6 +2041,9 @@ def cmd_migrate(args) -> int:
             src, dst = vaults.store_for(src_id, reg[src_id]), vaults.store_for(dst_id, reg[dst_id])
             entries = {n: e for n, e in src.load(project, for_write=args.move).items()
                        if not prefix or n == prefix or n.startswith(prefix + "/")}
+            # Attachments are not copied, so such entries stay where they are rather than lose their files.
+            with_files = sorted(n for n, e in entries.items() if getattr(e, "attachments", None))
+            entries = {n: e for n, e in entries.items() if n not in with_files}
             existing = dst.load(project, for_write=True)
             todo = {n: e for n, e in entries.items() if n not in existing}
             skipped = sorted(set(entries) - set(todo))
@@ -2049,7 +2052,7 @@ def cmd_migrate(args) -> int:
             already = [n for n in skipped if same(entries[n], existing[n])]
             key = lambda vid, n: n if vid == vaults.DEFAULT else f"{vid}:{n}"
             report = {"from": src_id, "to": dst_id, "prefix": prefix, "move": args.move, "copy": sorted(todo),
-                      "skipped_existing": skipped}
+                      "skipped_existing": skipped, "skipped_attachments": with_files}
             if args.dry_run or not (todo or (args.move and already)):
                 print(json.dumps(report, indent=2, ensure_ascii=False))
                 return 0
