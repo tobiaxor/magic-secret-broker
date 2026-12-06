@@ -408,4 +408,12 @@ PL = {
     'The two-step login code was not accepted.': 'Kod logowania dwuetapowego nie został przyjęty.',
     'Several items in the collection are named {name}; rename them in Bitwarden first.': 'Kilka wpisów w kolekcji nazywa się {name}; najpierw zmień ich nazwy w Bitwardenie.',
     'The default vault has entries named {names}; with a vault {vault} they could not be told apart. Rename them or pick another id.': 'Sejf domyślny ma wpisy o nazwach {names}; przy sejfie {vault} nie dałoby się ich odróżnić. Zmień ich nazwy albo wybierz inny identyfikator.',
+    'Move the vault to another place?': 'Przenieść sejf w inne miejsce?',
+    'list, add, move, remove, bind or unbind vaults (adding, moving and binding open a window)': 'lista, dodawanie, przenoszenie, usuwanie i przypisywanie sejfów (dodanie, przeniesienie i przypisanie otwierają okienko)',
+    'The vault is already there.': 'Sejf już tam jest.',
+    '{count} entries move from {source} to this place, with their current values only (not their history). Entry names and approvals stay the same; the old copy is left untouched.': '{count} wpisów przejdzie z {source} w to miejsce, tylko z bieżącymi wartościami (bez historii). Nazwy wpisów i zgody się nie zmieniają; stara kopia zostaje nietknięta.',
+    'The vault was not moved.': 'Sejfu nie przeniesiono.',
+    'The new place already holds different entries named {names}; nothing was moved.': 'W nowym miejscu są już inne wpisy o nazwach {names}; niczego nie przeniesiono.',
+    'Some entries did not arrive intact ({names}); the vault still points to the old place.': 'Część wpisów nie dotarła w całości ({names}); sejf nadal wskazuje stare miejsce.',
+    'Moved {vault}: {count} entries. The old copy is still at {source}; delete it when you no longer need it.': 'Przeniesiono {vault}: {count} wpisów. Stara kopia nadal jest w {source}; usuń ją, gdy nie będzie potrzebna.',
 }

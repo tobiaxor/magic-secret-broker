@@ -172,7 +172,25 @@ try:
     check("delete trashes in the named vault", r["code"] == 0 and run(["get", "lb:Svc/typed"])["code"] == sb.EXIT_NOT_FOUND)
     sb.set_mode(None, None, write=True)
 
+    MOVED = work / "moved" / "lb.kdbx"
+    USERS.extend([str(MOVED), f"{MOVED}#transformed_key"])
+    sb.dialog_new_vault = lambda path: {"password": "moved-pw-3", "remember": True}
     sb.grant_always(str(project), "lb:Hosting/db")
+    answers["vault"] = False
+    r = run(["vault", "move", "lb", "--kdbx", str(MOVED)])
+    check("move refused in the window changes nothing", r["code"] == sb.EXIT_DENIED and not MOVED.exists()
+          and vaults.registry()["lb"]["path"] == str(SECOND))
+    answers["vault"] = True
+    r = run(["vault", "move", "lb", "--kdbx", str(MOVED)])
+    check("move to a new .kdbx file", r["code"] == 0 and vaults.registry()["lb"]["path"] == str(MOVED.resolve())
+          and ("vault", "move", "lb") in dialogs)
+    r = run(["get", "lb:Hosting/db", "--field", "token"])
+    check("moved vault keeps names and approvals", r["code"] == 0 and r["out"] == "lb-token" and not dialogs)
+    check("old copy is left untouched", "Hosting/db" in vaults.store_for("x", {"type": "kdbx", "path": str(SECOND)}).load(None))
+    check("moving to the same place is refused", run(["vault", "move", "lb", "--kdbx", str(MOVED)])["code"] == sb.EXIT_NOT_FOUND)
+    run(["vault", "move", "lb", "--kdbx", str(SECOND)])
+    check("moving back onto an identical copy works", vaults.registry()["lb"]["path"] == str(SECOND.resolve()))
+
     sb.grant_day(str(project), "lb:Hosting/db")
     sb.grant_always(str(project), "Hosting/db")
     run(["vault", "remove", "lb"])
@@ -291,6 +309,17 @@ try:
         check("original stays in the source vault", "Hosting/db" in vaults.store_for("lb", vaults.registry()["lb"]).load(None))
         r = run(["migrate", "--from", "lb", "--to", "pp", "--prefix", "Hosting"])
         check("second migrate skips existing", r["code"] == 0 and json.loads(r["out"])["skipped_existing"] == ["Hosting/db"])
+        sb.grant_always(str(project), "lb:Svc/api")
+        r = run(["vault", "move", "lb", "--server", url, "--email", email, "--org", "Panpower", "--collection", "lionbridge"])
+        check("move a .kdbx vault to a new Bitwarden collection", r["code"] == 0 and vaults.registry()["lb"]["type"] == "bitwarden"
+              and sb._needs_tray(sb.build_parser().parse_args(["get", "lb:Svc/api"])))
+        r = run(["get", "lb:Svc/api"])
+        check("moved to Bitwarden: same name, approval kept", r["code"] == 0 and r["out"] == "second" and not dialogs)
+        BACK = work / "back.kdbx"
+        USERS.extend([str(BACK), f"{BACK}#transformed_key"])
+        r = run(["vault", "move", "lb", "--kdbx", str(BACK)])
+        check("move from Bitwarden back to a .kdbx file", r["code"] == 0 and vaults.registry()["lb"]["type"] == "kdbx"
+              and run(["get", "lb:Hosting/db", "--field", "host"])["out"] == "lb.example")
         sb.set_mode(None, None, write=True)
         run(["vault", "logout", "pp"])
         check("logout forgets the account", sb._kr_get(vaults._account(vaults.registry()["pp"])) is None and not vaults._SESSIONS)

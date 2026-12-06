@@ -157,7 +157,7 @@ class KdbxStore:
         self.vault, self.spec = vault_id, spec
         self.kp = None
 
-    def load(self, project: str | None, for_write: bool = False, interactive: bool = True) -> dict:
+    def load(self, project: str | None, for_write: bool = False, interactive: bool = True, create_collection: bool = False) -> dict:
         if self.vault == DEFAULT:
             self.kp = sb.open_vault(project, for_write=for_write, interactive=interactive)
         else:
@@ -330,7 +330,7 @@ class BitwardenStore:
                     raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
         return data
 
-    def load(self, project: str | None, for_write: bool = False, interactive: bool = True) -> dict:
+    def load(self, project: str | None, for_write: bool = False, interactive: bool = True, create_collection: bool = False) -> dict:
         import bitwarden as bw
 
         self.s = bitwarden_session(self.spec, project, interactive)
@@ -349,6 +349,10 @@ class BitwardenStore:
         for c in data.get("collections") or []:
             if c.get("organizationId") == self.org and bw.decrypt_str(okey, c["name"]) == self.spec["collection"]:
                 self.col = c["id"]
+        if self.col is None and create_collection:
+            self.col = self.s.create_collection(self.org, self.spec["collection"])["id"]
+            self.s.synced = (0.0, None)
+            data = self._sync(True)
         if self.col is None:
             raise sb.Locked(tr("The organization {org} has no collection {collection}.", org=self.spec["organization"],
                                collection=self.spec["collection"]))
