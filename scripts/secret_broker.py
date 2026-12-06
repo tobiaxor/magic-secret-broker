@@ -574,7 +574,8 @@ def dialog_mode(scope: str, project: str | None, write: bool = False) -> bool:
 def dialog_vault(action: str, vault_id: str, description: str, project: str | None, detail: str = "") -> bool:
     """Confirms a change that widens access: adding a vault, binding one to a project, copying entries into one."""
     result = {"ok": False}
-    heads = {"add": tr("Add a vault?"), "bind": tr("Use this vault in the project?"), "migrate": tr("Copy entries to another vault?")}
+    heads = {"add": tr("Add a vault?"), "bind": tr("Use this vault in the project?"), "migrate": tr("Copy entries to another vault?"),
+             "move": tr("Move the vault to another place?")}
     d = _Dialog("forget", tr("Secret broker — vaults"), heads.get(action, action), f"secret-broker vault {action}", project)
     d.section(tr("VAULT"))
     row = d.tk.Frame(d.body, bg=BG)
@@ -1874,14 +1875,7 @@ def cmd_vault(args) -> int:
             return fail(tr("A vault id has 1-32 lowercase letters, digits, - or _, and is not 'default'."), EXIT_NOT_FOUND)
         if args.id in reg:
             return fail(tr("Vault {vault} already exists; remove it first.", vault=args.id), EXIT_NOT_FOUND)
-        if args.kdbx:
-            here = Path(_cwd())
-            spec = {"type": "kdbx", "path": str((here / Path(args.kdbx).expanduser()).resolve()),
-                    "keyfile": str((here / Path(args.keyfile).expanduser()).resolve()) if args.keyfile else None}
-        else:
-            spec = {"type": "bitwarden", "server": (args.server or "").rstrip("/"), "email": args.email or "",
-                    "organization": args.org or "", "collection": args.collection or ""}
-        spec["label"] = args.label or args.id
+        spec = _vault_spec(args)
         if not vaults._valid_spec(spec):
             return fail(tr("Give --kdbx PATH, or --server https://... --email --org --collection."), EXIT_NOT_FOUND)
         try:
@@ -1898,6 +1892,10 @@ def cmd_vault(args) -> int:
         reg[args.id] = spec
         vaults.save_registry(reg)
         audit(action="vault-add", vault=args.id, decision="ok", where=vaults.describe(spec))
+    elif args.action == "move":
+        refused = _move_vault(args, reg, project)
+        if refused is not None:
+            return refused
     elif args.action == "remove":
         if args.id not in reg or args.id == vaults.DEFAULT:
             return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
@@ -1933,6 +1931,84 @@ def cmd_vault(args) -> int:
                                           for k, v in reg.items()}}
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
+
+
+def _vault_spec(args) -> dict:
+    if args.kdbx:
+        here = Path(_cwd())
+        spec = {"type": "kdbx", "path": str((here / Path(args.kdbx).expanduser()).resolve()),
+                "keyfile": str((here / Path(args.keyfile).expanduser()).resolve()) if args.keyfile else None}
+    else:
+        spec = {"type": "bitwarden", "server": (args.server or "").rstrip("/"), "email": args.email or "",
+                "organization": args.org or "", "collection": args.collection or ""}
+    spec["label"] = args.label or args.id
+    return spec
+
+
+def _copy_entries(dst, entries: dict, project: str) -> list[str]:
+    """Writes every entry and reads it back; returns the names whose fields or no-file mark did not arrive intact."""
+    for n, e in sorted(entries.items()):
+        dst.write(n, _all_values(e), is_no_file(e))
+    after = dst.load(project, for_write=True)
+    return [n for n, e in entries.items() if n not in after
+            or {f: v for f, v, _s in _all_values(after[n])} != {f: v for f, v, _s in _all_values(e)}
+            or is_no_file(after[n]) != is_no_file(e)]
+
+
+def _move_vault(args, reg: dict, project: str) -> int | None:
+    """Copies a vault to a new place and repoints its id there; names and approvals stay as they are."""
+    import vaults
+    if args.id not in reg or args.id == vaults.DEFAULT:
+        return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
+    old = reg[args.id]
+    spec = _vault_spec(args)
+    spec["label"] = args.label or old.get("label") or args.id
+    if not vaults._valid_spec(spec):
+        return fail(tr("Give --kdbx PATH, or --server https://... --email --org --collection."), EXIT_NOT_FOUND)
+    if vaults.describe(spec) == vaults.describe(old):
+        return fail(tr("The vault is already there."), EXIT_NOT_FOUND)
+    try:
+        with file_lock(vaults.lock_name(args.id), DIALOG_TIMEOUT_S + 30):
+            src, dst = vaults.store_for(args.id, old), vaults.store_for(args.id, spec)
+            entries = src.load(project)
+            detail = tr("{count} entries move from {source} to this place, with their current values only (not their "
+                        "history). Entry names and approvals stay the same; the old copy is left untouched.",
+                        count=len(entries), source=vaults.describe(old))
+            if not dialog_vault("move", args.id, vaults.describe(spec), project, detail):
+                audit(action="vault-move", vault=args.id, decision="deny")
+                return fail(tr("The vault was not moved."), EXIT_DENIED)
+            if spec["type"] == "kdbx" and not Path(spec["path"]).exists():
+                from pykeepass import create_database
+                res = dialog_new_vault(spec["path"])
+                if res["password"] is None:
+                    return fail(tr("Vault creation cancelled."), EXIT_DENIED)
+                Path(spec["path"]).parent.mkdir(parents=True, exist_ok=True)
+                kp = create_database(spec["path"], password=res["password"], keyfile=spec.get("keyfile"))
+                if res["remember"]:
+                    _kr_set(spec["path"], res["password"])
+                    _kr_set(f"{spec['path']}#transformed_key", base64.b64encode(kp.transformed_key).decode())
+            existing = dst.load(project, for_write=True, create_collection=True)
+            differ = sorted(n for n in set(entries) & set(existing)
+                            if {f: v for f, v, _s in _all_values(existing[n])} != {f: v for f, v, _s in _all_values(entries[n])})
+            if differ:
+                return fail(tr("The new place already holds different entries named {names}; nothing was moved.",
+                               names=", ".join(differ[:5])), EXIT_NOT_FOUND)
+            bad = _copy_entries(dst, {n: e for n, e in entries.items() if n not in existing}, project)
+            if bad:
+                audit(action="vault-move", vault=args.id, decision="failed", mismatched=len(bad))
+                return fail(tr("Some entries did not arrive intact ({names}); the vault still points to the old place.",
+                               names=", ".join(sorted(bad)[:5])), EXIT_NOT_FOUND)
+            with state_lock():
+                reg = vaults.registry()
+                reg[args.id] = spec
+                vaults.save_registry(reg)
+            audit(action="vault-move", vault=args.id, decision="ok", where=vaults.describe(spec), source=vaults.describe(old),
+                  copied=len(entries))
+    except Locked as e:
+        return fail(str(e), EXIT_LOCKED)
+    print(tr("Moved {vault}: {count} entries. The old copy is still at {source}; delete it when you no longer need it.",
+             vault=args.id, count=len(entries), source=vaults.describe(old)), file=sys.stderr)
+    return None
 
 
 def _all_values(entry) -> list[tuple[str, str, bool]]:
@@ -1973,12 +2049,7 @@ def cmd_migrate(args) -> int:
             if not dialog_vault("migrate", dst_id, vaults.describe(reg[dst_id]), project, detail):
                 audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="deny")
                 return fail(tr("Nothing was copied."), EXIT_DENIED)
-            for n, e in sorted(todo.items()):
-                dst.write(n, _all_values(e), is_no_file(e))
-            after = dst.load(project, for_write=True)
-            bad = [n for n, e in todo.items() if n not in after
-                   or {f: v for f, v, _s in _all_values(after[n])} != {f: v for f, v, _s in _all_values(e)}
-                   or is_no_file(after[n]) != is_no_file(e)]
+            bad = _copy_entries(dst, todo, project)
             for n in todo:
                 if n not in bad:
                     rename_secret_state(key(src_id, n), key(dst_id, n))
@@ -2097,6 +2168,8 @@ def _needs_tray(args) -> bool:
         return bool(remote & ({*vaults.bound(project, interactive=False)} | {*vaults.requested(project)}))
     if args.cmd == "migrate":
         return bool(remote & {args.source, args.to})
+    if args.cmd == "vault" and args.action == "move":
+        return bool(args.server) or args.id in remote
     return args.cmd == "vault" and args.action == "logout"
 
 
@@ -2149,8 +2222,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("open", help=tr("open the Secrets window (browse, edit, unlock the vault)"))
     sub.add_parser("tray", help=tr("tray icon: mode, history, approvals"))
     sub.add_parser("guard-hook", help=tr("Claude Code PreToolUse hook: blocks writing no-file secrets to files"))
-    p_vault = sub.add_parser("vault", help=tr("list, add, remove, bind or unbind vaults (adding and binding open a window)"))
-    p_vault.add_argument("action", nargs="?", choices=["list", "add", "remove", "bind", "unbind", "logout"], default="list")
+    p_vault = sub.add_parser("vault", help=tr("list, add, move, remove, bind or unbind vaults (adding, moving and binding open a window)"))
+    p_vault.add_argument("action", nargs="?", choices=["list", "add", "move", "remove", "bind", "unbind", "logout"], default="list")
     p_vault.add_argument("id", nargs="?")
     p_vault.add_argument("--kdbx", metavar=tr("PATH"), help=tr("a .kdbx file"))
     p_vault.add_argument("--keyfile", metavar=tr("PATH"))
