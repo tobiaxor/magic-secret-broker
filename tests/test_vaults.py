@@ -203,6 +203,36 @@ try:
           vaults._revision("2026-01-01T00:00:00.12Z") < vaults._revision("2026-01-01T00:00:00.1234567Z"))
     run(["vault", "add", "lb", "--kdbx", str(SECOND)])
 
+    elsewhere = str(work / "elsewhere")
+    r = run(["vault", "bind", "lb", "--all-projects"])
+    check("bind for every project asks and covers any project", r["code"] == 0 and ("vault", "bind", "lb") in dialogs
+          and vaults.bound(elsewhere, False) == ["lb"] and vaults.bound(str(project), False) == ["lb"])
+    check("vault list shows the all-projects binding", json.loads(run(["vault", "list"])["out"])["vaults"]["lb"]["all_projects"])
+    sb.set_mode("notify", None)
+    r = run(["get", "lb:Hosting/db"])
+    check("notify mode covers a vault bound for every project", r["code"] == 0 and not dialogs)
+    sb.set_mode(None, None)
+    run(["vault", "unbind", "lb", "--all-projects"])
+    check("unbind for every project", vaults.bound(elsewhere, False) == [])
+
+    run(["set", "Move/one", "--stdin", "--username", "u1"], stdin=b"one-value")
+    run(["set", "Move/two", "--stdin"], stdin=b"two-value")
+    run(["set", "lb:Move/two", "--stdin"], stdin=b"two-value")
+    sb.grant_always(str(project), "Move/one")
+    r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move", "--dry-run"])
+    check("move dry run changes nothing", r["code"] == 0 and "Move/one" in vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None))
+    r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])
+    rep = json.loads(r["out"])
+    left = vaults.store_for(vaults.DEFAULT, vaults.registry()[vaults.DEFAULT]).load(None)
+    check("move copies, verifies and trashes the originals", r["code"] == 0 and rep["moved"] == 2 and rep["copied"] == 1
+          and "Move/one" not in left and "Move/two" not in left and "Hosting/db" in left)
+    check("moved entry readable under the new name with its approval", run(["get", "lb:Move/one"])["out"] == "one-value"
+          and not dialogs and sb.has_always(str(project), "lb:Move/one") and not sb.has_always(str(project), "Move/one"))
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    check("originals wait in the recycle bin", {e.title for e in kpd.recyclebin_group.entries} >= {"one", "two"})
+    r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])
+    check("repeated move has nothing to do", r["code"] == 0 and json.loads(r["out"])["copy"] == [])
+
     real_protected, sealed_user = sb.protected, "bw:hello-test@example.test"
     USERS += [sealed_user, sealed_user + "#hello"]
     try:

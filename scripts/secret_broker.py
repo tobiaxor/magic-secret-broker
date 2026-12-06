@@ -1911,15 +1911,18 @@ def cmd_vault(args) -> int:
     elif args.action == "bind":
         if args.id not in reg or args.id == vaults.DEFAULT:
             return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
-        if args.id not in vaults.bound(project, interactive=False):
-            ok = dialog_vault("bind", args.id, vaults.describe(reg[args.id]), project)
-            audit(project=project, action="vault-bind", vault=args.id, decision="ok" if ok else "deny")
+        where = vaults.ALL_PROJECTS if args.all_projects else project
+        already = vaults.bindings().get(where, {"vaults": []})["vaults"] if args.all_projects else vaults.bound(project, interactive=False)
+        if args.id not in already:
+            ok = dialog_vault("bind", args.id, vaults.describe(reg[args.id]), tr("every project") if args.all_projects else project)
+            audit(project=where, action="vault-bind", vault=args.id, decision="ok" if ok else "deny")
             if not ok:
                 return fail(tr("The vault was not bound to the project."), EXIT_DENIED)
-            vaults.bind(project, args.id)
+            vaults.bind(where, args.id)
     elif args.action == "unbind":
-        vaults.bind(project, args.id, on=False)
-        audit(project=project, action="vault-unbind", vault=args.id, decision="ok")
+        where = vaults.ALL_PROJECTS if args.all_projects else project
+        vaults.bind(where, args.id, on=False)
+        audit(project=where, action="vault-unbind", vault=args.id, decision="ok")
     elif args.action == "logout":
         if args.id not in reg or reg[args.id]["type"] != "bitwarden":
             return fail(tr("No Bitwarden vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
@@ -1927,7 +1930,9 @@ def cmd_vault(args) -> int:
         audit(action="vault-logout", vault=args.id, decision="ok")
     reg = vaults.registry()
     here = vaults.bound(project, interactive=False)
-    out = {"project": project, "vaults": {k: {**v, "where": vaults.describe(v), "in_project": k == vaults.DEFAULT or k in here}
+    everywhere = vaults.bindings().get(vaults.ALL_PROJECTS, {"vaults": []})["vaults"]
+    out = {"project": project, "vaults": {k: {**v, "where": vaults.describe(v), "in_project": k == vaults.DEFAULT or k in here,
+                                              "all_projects": k == vaults.DEFAULT or k in everywhere}
                                           for k, v in reg.items()}}
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
@@ -2034,28 +2039,43 @@ def cmd_migrate(args) -> int:
     try:
         with file_lock(vaults.lock_name(src_id), DIALOG_TIMEOUT_S + 30), file_lock(vaults.lock_name(dst_id), DIALOG_TIMEOUT_S + 30):
             src, dst = vaults.store_for(src_id, reg[src_id]), vaults.store_for(dst_id, reg[dst_id])
-            entries = {n: e for n, e in src.load(project).items() if not prefix or n == prefix or n.startswith(prefix + "/")}
+            entries = {n: e for n, e in src.load(project, for_write=args.move).items()
+                       if not prefix or n == prefix or n.startswith(prefix + "/")}
             existing = dst.load(project, for_write=True)
             todo = {n: e for n, e in entries.items() if n not in existing}
             skipped = sorted(set(entries) - set(todo))
+            same = lambda a, b: ({f: v for f, v, _s in _all_values(a)} == {f: v for f, v, _s in _all_values(b)}
+                                 and is_no_file(a) == is_no_file(b))
+            already = [n for n in skipped if same(entries[n], existing[n])]
             key = lambda vid, n: n if vid == vaults.DEFAULT else f"{vid}:{n}"
-            report = {"from": src_id, "to": dst_id, "prefix": prefix, "copy": sorted(todo), "skipped_existing": skipped}
-            if args.dry_run or not todo:
+            report = {"from": src_id, "to": dst_id, "prefix": prefix, "move": args.move, "copy": sorted(todo),
+                      "skipped_existing": skipped}
+            if args.dry_run or not (todo or (args.move and already)):
                 print(json.dumps(report, indent=2, ensure_ascii=False))
                 return 0
-            detail = tr("{count} entries from {source} ({prefix}) will be copied, with their current values only (not their "
-                        "history). The originals stay where they are; approvals move to the new names.",
-                        count=len(todo), source=src_id, prefix=prefix or tr("all"))
+            if args.move:
+                detail = tr("{count} entries from {source} ({prefix}) move here, with their current values only (not their "
+                            "history). Each original goes to the source's recycle bin once its copy is verified, and its "
+                            "approvals move to the new name ({vault}:Group/Title).",
+                            count=len(todo) + len(already), source=src_id, prefix=prefix or tr("all"), vault=dst_id)
+            else:
+                detail = tr("{count} entries from {source} ({prefix}) will be copied, with their current values only (not their "
+                            "history). The originals stay where they are; approvals move to the new names.",
+                            count=len(todo), source=src_id, prefix=prefix or tr("all"))
             if not dialog_vault("migrate", dst_id, vaults.describe(reg[dst_id]), project, detail):
                 audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="deny")
                 return fail(tr("Nothing was copied."), EXIT_DENIED)
-            bad = _copy_entries(dst, todo, project)
-            for n in todo:
-                if n not in bad:
-                    rename_secret_state(key(src_id, n), key(dst_id, n))
+            bad = _copy_entries(dst, todo, project) if todo else []
+            done = [n for n in todo if n not in bad] + (already if args.move else [])
+            if args.move and done:
+                src.trash_many(done) if hasattr(src, "trash_many") else [src.trash(n) for n in done]
+            for n in done:
+                rename_secret_state(key(src_id, n), key(dst_id, n))
             report.update(copied=len(todo) - len(bad), mismatched=sorted(bad))
+            if args.move:
+                report["moved"] = len(done)
             audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="ok", copied=len(todo) - len(bad),
-                  mismatched=len(bad))
+                  mismatched=len(bad), moved=len(done) if args.move else 0)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
     print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -2233,10 +2253,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_vault.add_argument("--collection", help=tr("collection name"))
     p_vault.add_argument("--label")
     p_vault.add_argument("--project", metavar=tr("PATH"))
+    p_vault.add_argument("--all-projects", action="store_true",
+                         help=tr("bind or unbind for every project (the vault then behaves like the default one)"))
     p_mig = sub.add_parser("migrate", help=tr("copy entries to another vault (confirmed in a window)"))
     p_mig.add_argument("--from", dest="source", default="default")
     p_mig.add_argument("--to", required=True)
     p_mig.add_argument("--prefix", help=tr("only entries in this group, e.g. Panpower"))
+    p_mig.add_argument("--move", action="store_true",
+                       help=tr("after a verified copy, put the originals in the source's recycle bin"))
     p_mig.add_argument("--dry-run", action="store_true")
     return parser
 
