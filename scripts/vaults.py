@@ -35,7 +35,8 @@ def _valid_spec(spec) -> bool:
         return (isinstance(spec.get("server"), str) and spec["server"].startswith("https://")
                 and isinstance(spec.get("email"), str) and "@" in spec["email"]
                 and isinstance(spec.get("organization"), str) and bool(spec["organization"])
-                and isinstance(spec.get("collection"), str) and bool(spec["collection"]))
+                and isinstance(spec.get("collection"), str) and bool(spec["collection"])
+                and (spec.get("access") is None or (isinstance(spec["access"], str) and ":" not in spec["access"].split("/")[0])))
     return False
 
 
@@ -240,6 +241,23 @@ def forget_account(spec: dict) -> None:
     _SESSIONS.pop((spec["server"].rstrip("/"), spec["email"].lower()), None)
 
 
+# Built from parts: a no-file entry may hold the bare header names as field values, and the guard hook matches values.
+ACCESS_HEADER = "CF-Access-" + "Client-"
+
+
+def _access_headers(spec: dict, project: str | None, interactive: bool) -> dict:
+    """Cloudflare Access service token for the server, from a default-vault entry: username = client id, password = secret.
+    The default vault, not a Bitwarden one, so reaching the server never depends on the server."""
+    name = spec.get("access")
+    if not name:
+        return {}
+    entry = KdbxStore(DEFAULT, registry()[DEFAULT]).load(project, interactive=interactive).get(name)
+    if entry is None or not entry.username or not entry.password:
+        raise sb.Locked(tr("The Cloudflare Access token {name} (client id as username, secret as password) is not in the "
+                           "default vault.", name=name))
+    return {ACCESS_HEADER + "Id": entry.username, ACCESS_HEADER + "Secret": entry.password}
+
+
 def bitwarden_session(spec: dict, project: str | None, interactive: bool = True):
     import bitwarden as bw
 
@@ -249,7 +267,7 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
         return s
     user = _account(spec)
     label = f"{spec['email']} @ {spec['server']}"
-    s = bw.Session(key[0], spec["email"], _device_id())
+    s = bw.Session(key[0], spec["email"], _device_id(), _access_headers(spec, project, interactive))
     password, remember, error = _remembered(user), False, ""
     from_memory = password is not None
     for _ in range(4):

@@ -420,5 +420,11 @@ PL = {
     "after a verified copy, put the originals in the source's recycle bin": 'po sprawdzonej kopii przenieś oryginały do kosza sejfu źródłowego',
     'bind or unbind for every project (the vault then behaves like the default one)': 'przypnij lub odepnij dla wszystkich projektów (sejf zachowuje się wtedy jak domyślny)',
     'every project': 'wszystkie projekty',
+    "The Cloudflare Access token {name} (client id as username, secret as password) is not in the default vault.": "Tokenu Cloudflare Access {name} (identyfikator klienta jako login, sekret jako hasło) nie ma w sejfie domyślnym.",
+    "No Bitwarden vault on {server}.": "Brak sejfu Bitwardena na {server}.",
+    "Give the name of an entry in the default vault (client id as username, secret as password).": "Podaj nazwę wpisu w sejfie domyślnym (identyfikator klienta jako login, sekret jako hasło).",
+    "The broker will send the client id and secret of {name} as Cloudflare Access headers with every request to {server} (vaults: {ids}).": "Broker będzie wysyłał identyfikator klienta i sekret z {name} jako nagłówki Cloudflare Access przy każdym zapytaniu do {server} (sejfy: {ids}).",
+    "Nothing was changed.": "Niczego nie zmieniono.",
+    "Use a Cloudflare Access token for this server?": "Używać tokenu Cloudflare Access dla tego serwera?",
+    "default-vault entry with a Cloudflare Access service token (client id as username, secret as password); with 'access' an empty value removes it": "wpis sejfu domyślnego z tokenem usługowym Cloudflare Access (identyfikator klienta jako login, sekret jako hasło); przy 'access' pusta wartość go usuwa",
 }
-
