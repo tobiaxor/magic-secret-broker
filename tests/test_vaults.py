@@ -219,6 +219,7 @@ try:
     run(["set", "Move/two", "--stdin"], stdin=b"two-value")
     run(["set", "lb:Move/two", "--stdin"], stdin=b"two-value")
     sb.grant_always(str(project), "Move/one")
+    sb.remember_program(agent(), "prog-1", "allow", sb.program_scope("get", "Move/one"))
     kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
     att = kpd.add_entry(sb.ensure_group(kpd, ["Move"]), "file", "u", "file-pw")
     att.add_attachment(kpd.add_binary(b"payload"), "key.pem")
@@ -234,6 +235,8 @@ try:
           and "Move/file" in left and run(["get", "lb:Move/file"])["code"] == sb.EXIT_NOT_FOUND)
     check("moved entry readable under the new name with its approval", run(["get", "lb:Move/one"])["out"] == "one-value"
           and not dialogs and sb.has_always(str(project), "lb:Move/one") and not sb.has_always(str(project), "Move/one"))
+    check("a program's grant follows the moved entry", sb.known_program("prog-1", "get lb:Move/one") is not None
+          and sb.known_program("prog-1", "get Move/one") is None)
     kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
     check("originals wait in the recycle bin", {e.title for e in kpd.recyclebin_group.entries} >= {"one", "two"})
     r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])

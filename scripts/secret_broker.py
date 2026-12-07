@@ -1336,6 +1336,16 @@ def rename_secret_state(old: str, new: str) -> None:
         if old in settings["popup_secrets"]:
             settings["popup_secrets"][new] = settings["popup_secrets"].pop(old)
             save_settings(settings)
+        programs, changed = _load_state(PROGRAMS_FILE), False
+        for k, v in list(programs.items()):
+            scope = v.get("scope") if isinstance(v, dict) else None
+            command, _, secret = (scope or "").partition(" ")
+            if secret == old and k.endswith(" " + scope):
+                v["scope"] = program_scope(command, new)
+                programs[k[:-len(scope)] + v["scope"]] = programs.pop(k)
+                changed = True
+        if changed:
+            _save_state(PROGRAMS_FILE, programs)
 
 
 def has_always(project: str, name: str) -> bool:
