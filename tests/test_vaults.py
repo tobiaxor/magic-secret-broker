@@ -242,6 +242,70 @@ try:
     r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])
     check("repeated move has nothing to do", r["code"] == 0 and json.loads(r["out"])["copy"] == [])
 
+    kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
+    kpd.add_entry(sb.ensure_group(kpd, ["CF"]), "vw-access", "client-id-1", "client-secret-1")
+    kpd.save()
+    fake = ["--server", "https://vw.example.test", "--email", "a@example.test", "--collection", "C"]
+    run(["vault", "add", "fa", "--org", "A", *fake])
+    run(["vault", "add", "fb", "--org", "B", *fake])
+    answers["vault"] = False
+    r = run(["vault", "access", "--server", "https://vw.example.test", "--access", "CF/vw-access"])
+    check("access token refused in the window changes nothing", r["code"] == sb.EXIT_DENIED and "access" not in vaults.registry()["fa"])
+    answers["vault"] = True
+    check("access token must be a default-vault entry",
+          run(["vault", "access", "--server", "https://vw.example.test", "--access", "lb:Move/one"])["code"] == sb.EXIT_NOT_FOUND
+          and run(["vault", "access", "--server", "https://vw.example.test", "--access", "CF/missing"])["code"] == sb.EXIT_NOT_FOUND)
+    r = run(["vault", "access", "--server", "https://vw.example.test", "--access", "CF/vw-access"])
+    reg = vaults.registry()
+    check("access token set for every vault on the server", r["code"] == 0 and ("vault", "access", "fa, fb") in dialogs
+          and reg["fa"]["access"] == reg["fb"]["access"] == "CF/vw-access" and "access" not in reg["lb"])
+    hdrs = vaults._access_headers(reg["fa"], None, False)
+    h_id, h_secret = vaults.ACCESS_HEADER + "Id", vaults.ACCESS_HEADER + "Secret"
+    check("access headers come from the default vault", hdrs == {h_id: "client-id-1", h_secret: "client-secret-1"})
+    run(["vault", "access", "--server", "https://vw.example.test", "--access", ""])
+    check("empty access removes the token", "access" not in vaults.registry()["fa"])
+    run(["vault", "remove", "fa"])
+    run(["vault", "remove", "fb"])
+
+    import http.server, threading
+    import bitwarden as bwmod
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.update({k.lower(): v for k, v in self.headers.items()})
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{self.server.server_port}/cdn-cgi/access/login")
+                self.end_headers()
+                return
+            body = b'{"kdf":0,"kdfIterations":1000}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<html>sign in</html>")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    s = bwmod.Session(base, "a@example.test", "dev", hdrs)
+    s.prelogin()
+    check("client sends the access headers", seen.get(h_id.lower()) == "client-id-1" and seen.get(h_secret.lower()) == "client-secret-1")
+    try:
+        bwmod.Session(base + "/redirect", "a@example.test", "dev").prelogin()
+        check("a redirect to a sign-in page is reported as Access", False)
+    except bwmod.BitwardenError as e:
+        check("a redirect to a sign-in page is reported as Access", "Cloudflare Access" in str(e))
+    srv.shutdown()
+
     real_protected, sealed_user = sb.protected, "bw:hello-test@example.test"
     USERS += [sealed_user, sealed_user + "#hello"]
     try:

@@ -575,7 +575,8 @@ def dialog_vault(action: str, vault_id: str, description: str, project: str | No
     """Confirms a change that widens access: adding a vault, binding one to a project, copying entries into one."""
     result = {"ok": False}
     heads = {"add": tr("Add a vault?"), "bind": tr("Use this vault in the project?"), "migrate": tr("Copy entries to another vault?"),
-             "move": tr("Move the vault to another place?")}
+             "move": tr("Move the vault to another place?"),
+             "access": tr("Use a Cloudflare Access token for this server?")}
     d = _Dialog("forget", tr("Secret broker — vaults"), heads.get(action, action), f"secret-broker vault {action}", project)
     d.section(tr("VAULT"))
     row = d.tk.Frame(d.body, bg=BG)
@@ -1933,6 +1934,29 @@ def cmd_vault(args) -> int:
         where = vaults.ALL_PROJECTS if args.all_projects else project
         vaults.bind(where, args.id, on=False)
         audit(project=where, action="vault-unbind", vault=args.id, decision="ok")
+    elif args.action == "access":
+        server = (args.server or "").rstrip("/")
+        ids = sorted(k for k, v in reg.items() if v["type"] == "bitwarden" and v["server"] == server)
+        if not ids:
+            return fail(tr("No Bitwarden vault on {server}.", server=server or "?"), EXIT_NOT_FOUND)
+        name = args.access or None
+        if name and (":" in name.split("/")[0] or name not in vaults.store_for(vaults.DEFAULT, reg[vaults.DEFAULT]).load(project)):
+            return fail(tr("Give the name of an entry in the default vault (client id as username, secret as password)."),
+                        EXIT_NOT_FOUND)
+        if name:
+            detail = tr("The broker will send the client id and secret of {name} as Cloudflare Access headers with every "
+                        "request to {server} (vaults: {ids}).", name=name, server=server, ids=", ".join(ids))
+            if not dialog_vault("access", ", ".join(ids), server, None, detail):
+                audit(action="vault-access", server=server, decision="deny")
+                return fail(tr("Nothing was changed."), EXIT_DENIED)
+        for k in ids:
+            reg[k].pop("access", None)
+            if name:
+                reg[k]["access"] = name
+        vaults.save_registry(reg)
+        for key in [k for k in vaults._SESSIONS if k[0] == server]:
+            vaults._SESSIONS.pop(key, None)
+        audit(action="vault-access", server=server, entry=name or "", decision="ok")
     elif args.action == "logout":
         if args.id not in reg or reg[args.id]["type"] != "bitwarden":
             return fail(tr("No Bitwarden vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
@@ -1956,6 +1980,8 @@ def _vault_spec(args) -> dict:
     else:
         spec = {"type": "bitwarden", "server": (args.server or "").rstrip("/"), "email": args.email or "",
                 "organization": args.org or "", "collection": args.collection or ""}
+        if args.access:
+            spec["access"] = args.access
     spec["label"] = args.label or args.id
     return spec
 
@@ -1978,6 +2004,8 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
     old = reg[args.id]
     spec = _vault_spec(args)
     spec["label"] = args.label or old.get("label") or args.id
+    if spec["type"] == "bitwarden" and "access" not in spec and old.get("server") == spec["server"] and old.get("access"):
+        spec["access"] = old["access"]
     if not vaults._valid_spec(spec):
         return fail(tr("Give --kdbx PATH, or --server https://... --email --org --collection."), EXIT_NOT_FOUND)
     if vaults.describe(spec) == vaults.describe(old):
@@ -2256,7 +2284,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("tray", help=tr("tray icon: mode, history, approvals"))
     sub.add_parser("guard-hook", help=tr("Claude Code PreToolUse hook: blocks writing no-file secrets to files"))
     p_vault = sub.add_parser("vault", help=tr("list, add, move, remove, bind or unbind vaults (adding, moving and binding open a window)"))
-    p_vault.add_argument("action", nargs="?", choices=["list", "add", "move", "remove", "bind", "unbind", "logout"], default="list")
+    p_vault.add_argument("action", nargs="?", choices=["list", "add", "move", "remove", "bind", "unbind", "access", "logout"], default="list")
     p_vault.add_argument("id", nargs="?")
     p_vault.add_argument("--kdbx", metavar=tr("PATH"), help=tr("a .kdbx file"))
     p_vault.add_argument("--keyfile", metavar=tr("PATH"))
@@ -2265,6 +2293,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_vault.add_argument("--org", help=tr("organization name"))
     p_vault.add_argument("--collection", help=tr("collection name"))
     p_vault.add_argument("--label")
+    p_vault.add_argument("--access", metavar=tr("ENTRY"),
+                         help=tr("default-vault entry with a Cloudflare Access service token (client id as username, secret "
+                                 "as password); with 'access' an empty value removes it"))
     p_vault.add_argument("--project", metavar=tr("PATH"))
     p_vault.add_argument("--all-projects", action="store_true",
                          help=tr("bind or unbind for every project (the vault then behaves like the default one)"))

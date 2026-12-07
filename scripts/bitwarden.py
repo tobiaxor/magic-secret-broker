@@ -124,11 +124,16 @@ def _camel(o):
     return o
 
 
+ACCESS_REFUSED = ("Cloudflare Access refused the request (a sign-in page instead of the server); check the vault's "
+                  "Access service token")
+
+
 class Session:
     """A logged-in account: tokens plus the decrypted user key, private key and organization keys."""
 
-    def __init__(self, base: str, email: str, device_id: str):
+    def __init__(self, base: str, email: str, device_id: str, headers: dict | None = None):
         self.base = base.rstrip("/")
+        self.extra_headers = dict(headers or {})
         self.email = email
         self.device_id = device_id
         self.access_token = ""
@@ -145,6 +150,7 @@ class Session:
         # Cloudflare's Browser Integrity Check answers urllib's default User-Agent with 403 (error 1010).
         headers = {"Accept": "application/json", "Device-Type": str(DEVICE_TYPE), "User-Agent": "secret-broker",
                    "Bitwarden-Client-Name": "cli", "Bitwarden-Client-Version": "2026.10.0"}
+        headers.update(self.extra_headers)
         data = None
         if form is not None:
             data = urllib.parse.urlencode(form).encode()
@@ -160,12 +166,16 @@ class Session:
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT, context=SSL_CONTEXT) as r:
                 raw = r.read()
+                if urllib.parse.urlsplit(r.geturl()).netloc != urllib.parse.urlsplit(self.base).netloc:
+                    raise BitwardenError(f"{method} {path}: {ACCESS_REFUSED}", 403)
         except urllib.error.HTTPError as e:
             raw = e.read()
             try:
                 err = _camel(json.loads(raw or b"{}"))
             except ValueError:
                 err = {}
+                if e.code in (401, 403) and (b"cloudflareaccess" in raw.lower() or e.headers.get("cf-access-domain")):
+                    raise BitwardenError(f"{method} {path}: HTTP {e.code}: {ACCESS_REFUSED}", e.code) from None
             if "twoFactorProviders" in err or "twoFactorProviders2" in err:
                 raise TwoFactorRequired([int(p) for p in err.get("twoFactorProviders") or []]) from None
             msg = (err.get("errorModel") or {}).get("message") or err.get("message") \
