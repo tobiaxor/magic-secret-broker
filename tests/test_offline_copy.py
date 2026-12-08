@@ -44,6 +44,9 @@ class Server:
         self.key = bw.encrypt(bw.stretch(mkey), self.user_key.raw())
         self.org = str(uuid.uuid4())
         self.cols = {n: str(uuid.uuid4()) for n in ("afro", "other")}
+        # Stored once, as on a real server: the same ciphertext comes back with every sync.
+        self.org_entry = {"id": self.org, "name": "Panpower", "key": bw.rsa_encrypt(self.pub, self.org_key.raw())}
+        self.col_entries = [{"id": i, "organizationId": self.org, "name": bw.encrypt(self.org_key, n)} for n, i in self.cols.items()]
         self.ciphers = {}
         self.clock = 0
 
@@ -70,10 +73,8 @@ class Server:
             return {"access_token": "a", "refresh_token": "r", "expires_in": 3600, "key": self.key, "privateKey": self.private}
         if path.startswith("/api/sync"):
             return json.loads(json.dumps({
-                "profile": {"id": "user-1", "email": EMAIL, "organizations": [
-                    {"id": self.org, "name": "Panpower", "key": bw.rsa_encrypt(self.pub, self.org_key.raw())}]},
-                "collections": [{"id": i, "organizationId": self.org, "name": bw.encrypt(self.org_key, n)}
-                                for n, i in self.cols.items()],
+                "profile": {"id": "user-1", "email": EMAIL, "organizations": [self.org_entry]},
+                "collections": self.col_entries,
                 "ciphers": list(self.ciphers.values())}))
         cid = path.split("/")[3] if path.startswith("/api/ciphers/") else None
         if method == "GET" and cid in self.ciphers:
@@ -131,7 +132,7 @@ def restart():
     """What a new tray process starts with: no sessions, nothing remembered about the copy."""
     vaults._SESSIONS.clear()
     offline_copy._LAST_MAC.clear()
-    vaults._COPY_KEY = None
+    vaults._COPY_KEY, vaults._COPY_ANCHORS = None, {}
 
 
 def copy_text():
@@ -170,6 +171,14 @@ try:
     check("the key of the copy is kept in the default vault",
           keeper._state_key(PyKeePass(str(sb.KDBX_PATH), password=PW), name=vaults.COPY_KEY_NAME) == vaults._COPY_KEY
           and len(vaults._COPY_KEY) == 32)
+    saves = []
+    real_save = sb.save_vault
+    sb.save_vault = lambda kp: (saves.append(1), real_save(kp))[1]
+    next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
+    stamp = COPY.stat().st_mtime_ns
+    time.sleep(0.05)
+    run(["get", "pp:Hosting/api"])
+    check("a sync without changes rewrites the copy but not the default vault", not saves and COPY.stat().st_mtime_ns != stamp)
     on_disk = COPY.read_text(encoding="utf-8")
     check("the file alone names nothing", not any(x in on_disk + COPY.name for x in (EMAIL, "vw.offline.test", "Panpower", api, "kdf", "user-1")))
     check("the copy holds no plain values or names", not any(x in text for x in ("api-secret-1", "second-secret-2", "Hosting/api", BWPW)))
@@ -237,6 +246,8 @@ try:
     check("server back: logs in again and reads the new value", r["code"] == 0 and r["out"] == "api-secret-2"
           and "local copy" not in r["err"] and not next(iter(vaults._SESSIONS.values())).offline)
     check("the copy follows the sync", server.ciphers[api]["revisionDate"] in copy_text())
+    check("a change on the server saves the default vault once", len(saves) == 1)
+    older = on_disk
 
     newest = json.loads(json.dumps(server.ciphers[api]))
     kept = COPY.read_text(encoding="utf-8")
@@ -277,11 +288,17 @@ try:
     server.ciphers[api]["login"]["password"] = bw.encrypt(server.org_key, "api-secret-3")
     server.ciphers[api]["revisionDate"] = server.stamp()
     check("a later sync", run(["get", "pp:Hosting/api"])["out"] == "api-secret-3")
-    COPY.write_text(kept, encoding="utf-8")
+    newer = COPY.read_text(encoding="utf-8")
     server.down = True
-    vaults._SESSIONS.clear()
-    r = run(["get", "pp:Hosting/api"])
-    check("a copy swapped for an older one while the tray runs is refused", r["code"] == sb.EXIT_LOCKED and r["out"] == "")
+    for name, old in (("the previous copy", kept), ("a much older copy", older)):
+        COPY.write_text(old, encoding="utf-8")
+        restart()
+        r = run(["get", "pp:Hosting/api"])
+        check(f"{name} put back while the tray was stopped is refused", r["code"] == sb.EXIT_LOCKED and r["out"] == ""
+              and audited(action="tampered", reason="not the newest copy"))
+    COPY.write_text(newer, encoding="utf-8")
+    restart()
+    check("the newest copy still reads", run(["get", "pp:Hosting/api"])["out"] == "api-secret-3")
     server.down = False
 
     restart()

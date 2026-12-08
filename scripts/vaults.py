@@ -246,12 +246,68 @@ def forget_account(spec: dict) -> None:
 
 
 COPY_KEY_NAME = "secret-broker.offline-copy-key"
+COPY_ANCHORS_NAME = "secret-broker.offline-copy-anchors"
 _COPY_KEY: bytes | None = None
+_COPY_ANCHORS: dict = {}
+
+
+def _vault_item(kp, name: str, value: str | None = None) -> str | None:
+    """Reads, or with a value sets, an item of the vault's CustomData."""
+    from lxml.etree import SubElement
+
+    meta = kp.tree.getroot().find("Meta")
+    for item in meta.findall("CustomData/Item"):
+        if item.findtext("Key") == name:
+            if value is not None:
+                item.find("Value").text = value
+            return item.findtext("Value")
+    if value is not None:
+        data = meta.find("CustomData")
+        item = SubElement(data if data is not None else SubElement(meta, "CustomData"), "Item")
+        SubElement(item, "Key").text = name
+        SubElement(item, "Value").text = value
+    return value
+
+
+def _anchors(kp) -> dict:
+    try:
+        data = json.loads(_vault_item(kp, COPY_ANCHORS_NAME) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _anchor_id(account: str) -> str:
+    import hashlib
+    return hashlib.sha256(account.encode()).hexdigest()[:24]
+
+
+def _set_anchor(project: str | None, interactive: bool, account: str, digest: str) -> None:
+    """The default vault remembers which copy is the newest, so an older file put back on disk is not taken for it."""
+    global _COPY_ANCHORS
+    # A short wait: a window of another command may hold the vault for minutes, and the sync must not hang on it.
+    with sb.file_lock(lock_name(DEFAULT), 3):
+        store = KdbxStore(DEFAULT, registry()[DEFAULT])
+        store.load(project, for_write=True, interactive=interactive)
+        anchors = {**_anchors(store.kp), _anchor_id(account): digest}
+        _vault_item(store.kp, COPY_ANCHORS_NAME, json.dumps(anchors, sort_keys=True))
+        sb.save_vault(store.kp)
+    _COPY_ANCHORS = anchors
+
+
+def _read_copy(user: str, project: str | None, interactive: bool) -> dict | None:
+    import offline_copy
+
+    raw = offline_copy.read(user, _copy_key(project, interactive))
+    if raw is not None and offline_copy.digest(raw) != _COPY_ANCHORS.get(_anchor_id(user)):
+        sb.audit(action="tampered", file=offline_copy.path(user).name, decision="ignored", reason="not the newest copy")
+        return None
+    return raw
 
 
 def _copy_key(project: str | None, interactive: bool = True, create: bool = False) -> bytes | None:
     """The key that encrypts the copies on disk lives inside the default vault: a copy taken without that vault is noise."""
-    global _COPY_KEY
+    global _COPY_KEY, _COPY_ANCHORS
     if _COPY_KEY is None:
         import keeper
         store = KdbxStore(DEFAULT, registry()[DEFAULT])
@@ -264,7 +320,7 @@ def _copy_key(project: str | None, interactive: bool = True, create: bool = Fals
                 if key is None:
                     key = keeper._state_key(store.kp, create=True, name=COPY_KEY_NAME)
                     sb.save_vault(store.kp)
-        _COPY_KEY = key
+        _COPY_KEY, _COPY_ANCHORS = key, _anchors(store.kp)
     return _COPY_KEY
 
 
@@ -295,7 +351,7 @@ def _unlock_offline(s, user: str, password: str, project: str | None, interactiv
     import bitwarden as bw
     import offline_copy
 
-    raw = offline_copy.read(user, _copy_key(project, interactive))
+    raw = _read_copy(user, project, interactive)
     if raw is None:
         return False
     if time.time() - raw["saved"] > sb.OFFLINE_DAYS * 86400:
@@ -404,7 +460,7 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
             _remember(user, password)
         # A restart must not forget what was already seen: the copy on disk is the floor for the server's revisions.
         try:
-            body = offline_copy.checked(user, s.user_key, offline_copy.read(user, _copy_key(project, interactive)))
+            body = offline_copy.checked(user, s.user_key, _read_copy(user, project, interactive))
         except sb.Locked:
             body = None
         if body is not None:
@@ -476,7 +532,15 @@ class BitwardenStore:
             return
         wanted = {(v["organization"], v["collection"]) for v in registry().values()
                   if v["type"] == "bitwarden" and _account(v) == account} | {(self.spec["organization"], self.spec["collection"])}
-        offline_copy.save(account, key, self.s, data, wanted)
+        body = offline_copy.build(account, self.s, data, wanted)
+        found = offline_copy.digest(body)
+        # The vault file is saved only when something in the vaults changed on the server, not on every sync.
+        if _COPY_ANCHORS.get(_anchor_id(account)) != found:
+            try:
+                _set_anchor(project, interactive, account, found)
+            except sb.Locked:
+                return
+        offline_copy.write(account, key, self.s.user_key, body)
 
     def load(self, project: str | None, for_write: bool = False, interactive: bool = True, create_collection: bool = False) -> dict:
         import bitwarden as bw

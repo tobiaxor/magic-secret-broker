@@ -77,7 +77,21 @@ def checked(account: str, user_key, raw: dict | None) -> dict | None:
     return body
 
 
-def save(account: str, copy_key: bytes, session, data: dict, wanted: set[tuple[str, str]]) -> None:
+STABLE = ("id", "organizationId", "collectionIds", "revisionDate", "type", "key", "name", "notes", "login", "fields")
+
+
+def digest(body: dict) -> str:
+    """What the default vault remembers as the newest copy: the keys and every item's content and revision, but not the
+    time of the sync nor fields a server may fill in anew with each answer (attachment links, permissions)."""
+    sync = body["sync"]
+    stable = {"account": body["account"], "kdf": body["kdf"], "key": body["key"], "privateKey": body["privateKey"],
+              "organizations": sync["profile"].get("organizations"),
+              "collections": sorted((c.get("id"), c.get("name")) for c in sync.get("collections") or []),
+              "ciphers": sorted(([c.get(k) for k in STABLE] for c in sync["ciphers"]), key=lambda c: str(c[0]))}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def build(account: str, session, data: dict, wanted: set[tuple[str, str]]) -> dict:
     """Keeps only the collections the registered vaults use: the rest of the account never reaches the disk."""
     import bitwarden as bw
 
@@ -86,7 +100,7 @@ def save(account: str, copy_key: bytes, session, data: dict, wanted: set[tuple[s
             and (session.orgs[c["organizationId"]], bw.decrypt_str(session.org_keys[c["organizationId"]], c["name"])) in wanted]
     ids = {c["id"] for c in cols}
     profile = data.get("profile") or {}
-    body = {
+    return {
         "account": account, "saved": time.time(), "kdf": session.kdf, "key": session.protected_key,
         "privateKey": session.protected_private_key,
         "sync": {
@@ -98,7 +112,10 @@ def save(account: str, copy_key: bytes, session, data: dict, wanted: set[tuple[s
                         and ids & set(c.get("collectionIds") or []) and not c.get("deletedDate")],
         },
     }
-    mac = _mac(session.user_key, body)
+
+
+def write(account: str, copy_key: bytes, user_key, body: dict) -> None:
+    mac = _mac(user_key, body)
     target = path(account)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix=".tmp")
