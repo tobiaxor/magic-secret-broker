@@ -145,6 +145,9 @@ class Session:
         self.org_keys: dict[str, SymKey] = {}
         self.orgs: dict[str, str] = {}
         self.user_id = ""
+        self.kdf: dict | None = None
+        self.protected_key = self.protected_private_key = ""
+        self.offline = False
 
     def _request(self, method: str, path: str, body=None, form: dict | None = None, auth: bool = True):
         # Cloudflare's Browser Integrity Check answers urllib's default User-Agent with 403 (error 1010).
@@ -205,7 +208,16 @@ class Session:
         self._take_tokens(tok)
         self.user_key = SymKey.from_bytes(decrypt(stretch(mkey), tok["key"]))
         self.private_key = decrypt(self.user_key, tok["privateKey"])
+        self.kdf = {k: kdf.get(k) for k in ("kdf", "kdfIterations", "kdfMemory", "kdfParallelism")}
+        self.protected_key, self.protected_private_key = tok["key"], tok["privateKey"]
         return tok.get("twoFactorToken")
+
+    def unlock_offline(self, password: str, kdf: dict, protected_key: str, protected_private_key: str) -> None:
+        """Keys from a saved login answer instead of the server; a wrong password fails the MAC of the wrapped user key."""
+        user_key = SymKey.from_bytes(decrypt(stretch(master_key(password, self.email, kdf)), protected_key))
+        self.private_key = decrypt(user_key, protected_private_key)
+        self.user_key = user_key
+        self.offline = True
 
     def _take_tokens(self, tok: dict) -> None:
         self.access_token = tok["access_token"]
@@ -219,7 +231,10 @@ class Session:
 
     def sync(self) -> dict:
         data = self._request("GET", "/api/sync?excludeDomains=true")
-        prof = data["profile"]
+        self.take_profile(data["profile"])
+        return data
+
+    def take_profile(self, prof: dict) -> None:
         self.user_id = prof["id"]
         self.org_keys.clear()
         self.orgs.clear()
@@ -227,7 +242,6 @@ class Session:
             if o.get("key"):
                 self.org_keys[o["id"]] = SymKey.from_bytes(rsa_decrypt(self.private_key, o["key"]))
                 self.orgs[o["id"]] = o.get("name") or o["id"]
-        return data
 
     def key_for(self, org_id: str | None) -> SymKey:
         if org_id:

@@ -238,7 +238,7 @@ class _Dialog:
             root.mainloop()
 
 
-def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: bool = False) -> tuple[str, str]:
+def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: bool = False, offline: str = "") -> tuple[str, str]:
     result = {"choice": "deny"}
     d = _Dialog("approve", tr("Secret broker — secret request"), tr("The agent asks for a secret"), "secret-broker get", project)
     tk = d.tk
@@ -253,6 +253,10 @@ def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: 
     if no_file:
         warn = THEMES["forget"]
         tk.Label(d.body, text="  " + tr("{tag}: the agent may not write this value to files (except a git-ignored file in a temporary worktree)", tag=NO_FILE_TAG) + "  ",
+                 font=(FONT, 9), bg=warn["tint"], fg=warn["hover"], wraplength=d.px(440), justify="left").pack(anchor="w", pady=(d.px(4), 0))
+    if offline:
+        warn = THEMES["forget"]
+        tk.Label(d.body, text="  " + tr("Server unreachable: the value comes from the local copy made {age} ago", age=offline) + "  ",
                  font=(FONT, 9), bg=warn["tint"], fg=warn["hover"], wraplength=d.px(440), justify="left").pack(anchor="w", pady=(d.px(4), 0))
 
     def pick(choice: str):
@@ -1482,23 +1486,39 @@ def refuse(msg: str, comment: str) -> int:
     return fail(msg + " " + tr("User comment: {comment}", comment=comment) if comment else msg, EXIT_DENIED)
 
 
+def _age(since: float) -> str:
+    n = max(0, int(time.time() - since))
+    if n < 90:
+        return tr("{n} s", n=n)
+    if n < 90 * 60:
+        return tr("{n} min", n=n // 60)
+    if n < 48 * 3600:
+        return tr("{n} h", n=n // 3600)
+    return tr("{n} days", n=n // 86400)
+
+
 def cmd_list(args) -> int:
     import vaults
     project = project_root(_cwd())
     reg = vaults.registry()
-    rows, shown = [], {}
+    rows, shown, copies = [], {}, {}
     try:
         ids = [vaults.DEFAULT] + vaults.bound(project)
     except Locked as e:
         return fail(str(e), EXIT_LOCKED)
     for vid in ids:
         try:
-            entries = vaults.store_for(vid, reg[vid]).load(project)
+            store = vaults.store_for(vid, reg[vid])
+            entries = store.load(project)
         except Locked as e:
             if vid == vaults.DEFAULT:
                 return fail(str(e), EXIT_LOCKED)
             print(tr("Vault {vault} skipped: {error}", vault=vid, error=e), file=sys.stderr)
             continue
+        if store.offline_at:
+            copies[vid] = datetime.fromtimestamp(store.offline_at).isoformat(timespec="seconds")
+            print(tr("NOTE: the server of vault {vault} is unreachable; its entries come from the local copy made {age} ago.",
+                     vault=vid, age=_age(store.offline_at)), file=sys.stderr)
         shown[vid] = vaults.describe(reg[vid])
         for n, e in sorted(entries.items()):
             key = n if vid == vaults.DEFAULT else f"{vid}:{n}"
@@ -1509,7 +1529,8 @@ def cmd_list(args) -> int:
     kept = {n for n in load_no_file()["names"] if (vaults.split(n)[0] or vaults.DEFAULT) not in shown}
     remember_no_file(names=sorted({r["name"] for r in rows if r["no_file"]} | kept))
     if args.json:
-        print(json.dumps({"project": project, "vaults": shown, "secrets": rows}, ensure_ascii=False, indent=1))
+        print(json.dumps({"project": project, "vaults": shown, **({"offline_copies": copies} if copies else {}), "secrets": rows},
+                         ensure_ascii=False, indent=1))
     else:
         for r in rows:
             mark = (f"  [{r['approval']}]" if r["approval"] else "") + (f"  [{NO_FILE_TAG}]" if r["no_file"] else "")
@@ -1524,9 +1545,12 @@ def cmd_get(args) -> int:
     target = vaults.resolve(args.name)
     name = target.key
     hit, entry = (False, None) if VAULT_PROVIDER is not None or target.vault != vaults.DEFAULT else vault_cache.cached_entry(name)
+    copy_at = None
     if not hit:
         try:
-            entry = target.store().load(project).get(target.name)
+            store = target.store()
+            entry = store.load(project).get(target.name)
+            copy_at = store.offline_at
         except Locked as e:
             return fail(str(e), EXIT_LOCKED)
     if entry is None:
@@ -1544,19 +1568,23 @@ def cmd_get(args) -> int:
 
     # Notify mode covers the vaults the project uses; a secret from any other vault always opens a window.
     in_project = target.vault == vaults.DEFAULT or target.vault in vaults.bound(project, interactive=False)
+    source = {"source": "offline-copy"} if copy_at else {}
     if approval(project, name):
-        audit(project=project, secret=name, field=args.field, decision="remembered")
+        audit(project=project, secret=name, field=args.field, decision="remembered", **source)
     elif in_project and project_mode(project) == "notify" and ensure_tray():
-        audit(project=project, secret=name, field=args.field, decision="notified", reason=args.reason or "")
+        audit(project=project, secret=name, field=args.field, decision="notified", reason=args.reason or "", **source)
     else:
-        choice, comment = dialog_approve(name, args.field, project, args.reason or "", no_file)
-        audit(project=project, secret=name, field=args.field, decision=choice, reason=args.reason or "", comment=comment)
+        choice, comment = dialog_approve(name, args.field, project, args.reason or "", no_file, _age(copy_at) if copy_at else "")
+        audit(project=project, secret=name, field=args.field, decision=choice, reason=args.reason or "", comment=comment, **source)
         if choice == "deny":
             return refuse(tr("The user denied access to the secret."), comment)
         if choice == "always":
             grant_always(project, name)
         elif choice == "day":
             grant_day(project, name)
+    if copy_at:
+        print(tr("NOTE: the server is unreachable; '{name}' comes from the local copy made {age} ago and may be out of date.",
+                 name=name, age=_age(copy_at)), file=sys.stderr)
     if no_file:
         remember_no_file(value=(name, value))
         print(tr("NOTE: '{name}' is tagged {tag}. Keep it only in a variable/process; do not write it to .env, configs, scripts or other files (exception: a git-ignored file in a temporary worktree).", name=name, tag=NO_FILE_TAG), file=sys.stderr)
@@ -1910,8 +1938,10 @@ def cmd_vault(args) -> int:
     elif args.action == "remove":
         if args.id not in reg or args.id == vaults.DEFAULT:
             return fail(tr("No vault {vault}.", vault=args.id), EXIT_NOT_FOUND)
-        reg.pop(args.id)
+        gone = reg.pop(args.id)
         vaults.save_registry(reg)
+        if gone["type"] == "bitwarden":
+            vaults.drop_copy(gone)
         drop_vault_state(args.id + ":")
         with state_lock():
             data = vaults.bindings()
@@ -1966,7 +1996,8 @@ def cmd_vault(args) -> int:
     here = vaults.bound(project, interactive=False)
     everywhere = vaults.bindings().get(vaults.ALL_PROJECTS, {"vaults": []})["vaults"]
     out = {"project": project, "vaults": {k: {**v, "where": vaults.describe(v), "in_project": k == vaults.DEFAULT or k in here,
-                                              "all_projects": k == vaults.DEFAULT or k in everywhere}
+                                              "all_projects": k == vaults.DEFAULT or k in everywhere,
+                                              **({"offline_copy": vaults.copy_status(v)} if v["type"] == "bitwarden" else {})}
                                           for k, v in reg.items()}}
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
@@ -2014,6 +2045,8 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
         with file_lock(vaults.lock_name(args.id), DIALOG_TIMEOUT_S + 30):
             src, dst = vaults.store_for(args.id, old), vaults.store_for(args.id, spec)
             entries = src.load(project)
+            if src.offline_at:
+                return fail(tr("The Bitwarden server is unreachable; the local copy is read-only."), EXIT_LOCKED)
             detail = tr("{count} entries move from {source} to this place, with their current values only (not their "
                         "history). Entry names and approvals stay the same; the old copy is left untouched.",
                         count=len(entries), source=vaults.describe(old))
@@ -2045,6 +2078,8 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
                 reg = vaults.registry()
                 reg[args.id] = spec
                 vaults.save_registry(reg)
+            if old["type"] == "bitwarden":
+                vaults.drop_copy(old)
             audit(action="vault-move", vault=args.id, decision="ok", where=vaults.describe(spec), source=vaults.describe(old),
                   copied=len(entries))
     except Locked as e:
@@ -2079,6 +2114,8 @@ def cmd_migrate(args) -> int:
             src, dst = vaults.store_for(src_id, reg[src_id]), vaults.store_for(dst_id, reg[dst_id])
             entries = {n: e for n, e in src.load(project, for_write=args.move).items()
                        if not prefix or n == prefix or n.startswith(prefix + "/")}
+            if src.offline_at:
+                return fail(tr("The Bitwarden server is unreachable; the local copy is read-only."), EXIT_LOCKED)
             # Attachments are not copied, so such entries stay where they are rather than lose their files.
             with_files = sorted(n for n, e in entries.items() if getattr(e, "attachments", None))
             entries = {n: e for n, e in entries.items() if n not in with_files}

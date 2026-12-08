@@ -33,7 +33,7 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name)
 
 
-def approve(secret, field, project, reason, no_file=False):
+def approve(secret, field, project, reason, no_file=False, offline=""):
     dialogs.append(("approve", secret))
     return answers["approve"], ""
 
