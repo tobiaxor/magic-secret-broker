@@ -826,11 +826,24 @@ def _swap(tmp: Path, target: Path) -> None:
     raise Locked(tr("Could not replace the vault file (locked by another program?). The new version is kept in {tmp}", tmp=tmp))
 
 
+def keep_full_history(kp) -> None:
+    """KeePass and KeePassXC trim an entry's history to these limits (10 versions, 6 MB by default) when they edit it."""
+    from lxml.etree import SubElement
+
+    meta = kp.tree.find("Meta")
+    for tag in ("HistoryMaxItems", "HistoryMaxSize"):
+        el = meta.find(tag)
+        if el is None:
+            el = SubElement(meta, tag)
+        el.text = "-1"
+
+
 def save_vault(kp):
     """Write to a temp file, prove it opens, keep a .bak, then swap; refresh the cached key (new salt)."""
     from pykeepass import PyKeePass
 
     target = Path(kp.filename)
+    keep_full_history(kp)
     fd, name = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix=".tmp")
     os.close(fd)
     tmp = Path(name)
@@ -1986,14 +1999,16 @@ def _vault_spec(args) -> dict:
     return spec
 
 
-def _copy_entries(dst, entries: dict, project: str) -> list[str]:
-    """Writes every entry and reads it back; returns the names whose fields or no-file mark did not arrive intact."""
+def _copy_entries(src, dst, entries: dict, project: str) -> list[str]:
+    """Writes every entry and reads it back; returns the names whose fields, history or no-file mark did not arrive intact."""
+    versions = {n: src.versions(n, e) if dst.keeps_history else [] for n, e in entries.items()}
     for n, e in sorted(entries.items()):
-        dst.write(n, _all_values(e), is_no_file(e))
+        dst.write(n, _all_values(e), is_no_file(e), versions[n])
     after = dst.load(project, for_write=True)
-    return [n for n, e in entries.items() if n not in after
-            or {f: v for f, v, _s in _all_values(after[n])} != {f: v for f, v, _s in _all_values(e)}
-            or is_no_file(after[n]) != is_no_file(e)]
+    values = lambda e: {f: v for f, v, _s in _all_values(e)}
+    return [n for n, e in entries.items() if n not in after or values(after[n]) != values(e)
+            or is_no_file(after[n]) != is_no_file(e)
+            or [values(h) for h in getattr(after[n], "history", [])] != [{f: v for f, v, _s in vs} for _t, vs in versions[n]]]
 
 
 def _move_vault(args, reg: dict, project: str) -> int | None:
@@ -2014,9 +2029,9 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
         with file_lock(vaults.lock_name(args.id), DIALOG_TIMEOUT_S + 30):
             src, dst = vaults.store_for(args.id, old), vaults.store_for(args.id, spec)
             entries = src.load(project)
-            detail = tr("{count} entries move from {source} to this place, with their current values only (not their "
-                        "history). Entry names and approvals stay the same; the old copy is left untouched.",
-                        count=len(entries), source=vaults.describe(old))
+            detail = tr("{count} entries move from {source} to this place, {what}. Entry names and approvals stay the "
+                        "same; the old copy is left untouched.",
+                        count=len(entries), source=vaults.describe(old), what=_what_moves(spec))
             if not dialog_vault("move", args.id, vaults.describe(spec), project, detail):
                 audit(action="vault-move", vault=args.id, decision="deny")
                 return fail(tr("The vault was not moved."), EXIT_DENIED)
@@ -2036,7 +2051,7 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
             if differ:
                 return fail(tr("The new place already holds different entries named {names}; nothing was moved.",
                                names=", ".join(differ[:5])), EXIT_NOT_FOUND)
-            bad = _copy_entries(dst, {n: e for n, e in entries.items() if n not in existing}, project)
+            bad = _copy_entries(src, dst, {n: e for n, e in entries.items() if n not in existing}, project)
             if bad:
                 audit(action="vault-move", vault=args.id, decision="failed", mismatched=len(bad))
                 return fail(tr("Some entries did not arrive intact ({names}); the vault still points to the old place.",
@@ -2052,6 +2067,12 @@ def _move_vault(args, reg: dict, project: str) -> int | None:
     print(tr("Moved {vault}: {count} entries. The old copy is still at {source}; delete it when you no longer need it.",
              vault=args.id, count=len(entries), source=vaults.describe(old)), file=sys.stderr)
     return None
+
+
+def _what_moves(dst_spec: dict) -> str:
+    if dst_spec["type"] == "kdbx":
+        return tr("with their history of earlier values")
+    return tr("with their current values only (not their history)")
 
 
 def _all_values(entry) -> list[tuple[str, str, bool]]:
@@ -2095,18 +2116,19 @@ def cmd_migrate(args) -> int:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
                 return 0
             if args.move:
-                detail = tr("{count} entries from {source} ({prefix}) move here, with their current values only (not their "
-                            "history). Each original goes to the source's recycle bin once its copy is verified, and its "
-                            "approvals move to the new name ({vault}:Group/Title).",
-                            count=len(todo) + len(already), source=src_id, prefix=prefix or tr("all"), vault=dst_id)
+                detail = tr("{count} entries from {source} ({prefix}) move here, {what}. Each original goes to the "
+                            "source's recycle bin once its copy is verified, and its approvals move to the new name "
+                            "({vault}:Group/Title).",
+                            count=len(todo) + len(already), source=src_id, prefix=prefix or tr("all"), vault=dst_id,
+                            what=_what_moves(reg[dst_id]))
             else:
-                detail = tr("{count} entries from {source} ({prefix}) will be copied, with their current values only (not their "
-                            "history). The originals stay where they are; approvals move to the new names.",
-                            count=len(todo), source=src_id, prefix=prefix or tr("all"))
+                detail = tr("{count} entries from {source} ({prefix}) will be copied, {what}. The originals stay where "
+                            "they are; approvals move to the new names.",
+                            count=len(todo), source=src_id, prefix=prefix or tr("all"), what=_what_moves(reg[dst_id]))
             if not dialog_vault("migrate", dst_id, vaults.describe(reg[dst_id]), project, detail):
                 audit(action="migrate", vault=dst_id, source=src_id, prefix=prefix, decision="deny")
                 return fail(tr("Nothing was copied."), EXIT_DENIED)
-            bad = _copy_entries(dst, todo, project) if todo else []
+            bad = _copy_entries(src, dst, todo, project) if todo else []
             done = [n for n in todo if n not in bad] + (already if args.move else [])
             if args.move and done:
                 src.trash_many(done) if hasattr(src, "trash_many") else [src.trash(n) for n in done]
