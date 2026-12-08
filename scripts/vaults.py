@@ -22,6 +22,7 @@ NO_FILE_FIELD = "secret-broker:no-file"
 HISTORY_FIELD = "secret-broker:history"
 HISTORY_KEEP = 5
 SYNC_MAX_AGE_S = 20
+OFFLINE_RETRY_S = 60
 
 
 # ---- registry and bindings -------------------------------------------------------------------------------------------
@@ -156,6 +157,8 @@ def lock_name(vault_id: str) -> str:
 # ---- stores ----------------------------------------------------------------------------------------------------------
 
 class KdbxStore:
+    offline_at = None
+
     def __init__(self, vault_id: str, spec: dict):
         self.vault, self.spec = vault_id, spec
         self.kp = None
@@ -265,6 +268,134 @@ def forget_account(spec: dict) -> None:
     for u in (user, user + "#hello", user + "#2fa", user + "#2fa#hello"):
         sb._kr_del(u)
     _SESSIONS.pop((spec["server"].rstrip("/"), spec["email"].lower()), None)
+    drop_copy(spec)
+
+
+COPY_KEY_NAME = "secret-broker.offline-copy-key"
+COPY_ANCHORS_NAME = "secret-broker.offline-copy-anchors"
+_COPY_KEY: bytes | None = None
+_COPY_ANCHORS: dict = {}
+
+
+def _vault_item(kp, name: str, value: str | None = None) -> str | None:
+    """Reads, or with a value sets, an item of the vault's CustomData."""
+    from lxml.etree import SubElement
+
+    meta = kp.tree.getroot().find("Meta")
+    for item in meta.findall("CustomData/Item"):
+        if item.findtext("Key") == name:
+            if value is not None:
+                item.find("Value").text = value
+            return item.findtext("Value")
+    if value is not None:
+        data = meta.find("CustomData")
+        item = SubElement(data if data is not None else SubElement(meta, "CustomData"), "Item")
+        SubElement(item, "Key").text = name
+        SubElement(item, "Value").text = value
+    return value
+
+
+def _anchors(kp) -> dict:
+    try:
+        data = json.loads(_vault_item(kp, COPY_ANCHORS_NAME) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _anchor_id(account: str) -> str:
+    import hashlib
+    return hashlib.sha256(account.encode()).hexdigest()[:24]
+
+
+def _set_anchor(project: str | None, interactive: bool, account: str, digest: str) -> None:
+    """The default vault remembers which copy is the newest, so an older file put back on disk is not taken for it."""
+    global _COPY_ANCHORS
+    # A short wait: a window of another command may hold the vault for minutes, and the sync must not hang on it.
+    with sb.file_lock(lock_name(DEFAULT), 3):
+        store = KdbxStore(DEFAULT, registry()[DEFAULT])
+        store.load(project, for_write=True, interactive=interactive)
+        anchors = {**_anchors(store.kp), _anchor_id(account): digest}
+        _vault_item(store.kp, COPY_ANCHORS_NAME, json.dumps(anchors, sort_keys=True))
+        sb.save_vault(store.kp)
+    _COPY_ANCHORS = anchors
+
+
+def _read_copy(user: str, project: str | None, interactive: bool) -> dict | None:
+    import offline_copy
+
+    raw = offline_copy.read(user, _copy_key(project, interactive))
+    if raw is not None and offline_copy.digest(raw) != _COPY_ANCHORS.get(_anchor_id(user)):
+        sb.audit(action="tampered", file=offline_copy.path(user).name, decision="ignored", reason="not the newest copy")
+        return None
+    return raw
+
+
+def _copy_key(project: str | None, interactive: bool = True, create: bool = False) -> bytes | None:
+    """The key that encrypts the copies on disk lives inside the default vault: a copy taken without that vault is noise."""
+    global _COPY_KEY, _COPY_ANCHORS
+    if _COPY_KEY is None:
+        import keeper
+        store = KdbxStore(DEFAULT, registry()[DEFAULT])
+        store.load(project, interactive=interactive)
+        key = keeper._state_key(store.kp, name=COPY_KEY_NAME)
+        if key is None and create:
+            with sb.file_lock(lock_name(DEFAULT), 15):
+                store.load(project, for_write=True, interactive=interactive)
+                key = keeper._state_key(store.kp, name=COPY_KEY_NAME)
+                if key is None:
+                    key = keeper._state_key(store.kp, create=True, name=COPY_KEY_NAME)
+                    sb.save_vault(store.kp)
+        _COPY_KEY, _COPY_ANCHORS = key, _anchors(store.kp)
+    return _COPY_KEY
+
+
+def drop_copy(spec: dict) -> None:
+    """The copy covers every vault of the account; the next sync writes it again for the vaults still registered."""
+    import offline_copy
+    offline_copy.drop(_account(spec))
+
+
+def copy_status(spec: dict, project: str | None) -> dict | None:
+    import offline_copy
+    try:
+        key = _copy_key(project, interactive=False)
+    except sb.Locked:
+        key = None
+    return offline_copy.status(_account(spec), key)
+
+
+def _seen(body: dict) -> dict:
+    return {c["id"]: _revision(c.get("revisionDate")) for c in body["sync"]["ciphers"]}
+
+
+class _WrongPassword(Exception):
+    pass
+
+
+def _unlock_offline(s, user: str, password: str, project: str | None, interactive: bool) -> bool:
+    import bitwarden as bw
+    import offline_copy
+
+    raw = _read_copy(user, project, interactive)
+    if raw is None:
+        return False
+    if time.time() - raw["saved"] > sb.OFFLINE_DAYS * 86400:
+        raise sb.Locked(tr("The Bitwarden server is unreachable and the local copy is older than {days} days, so it is no "
+                           "longer used.", days=f"{sb.OFFLINE_DAYS:g}"))
+    try:
+        s.unlock_offline(password, raw["kdf"], raw["key"], raw["privateKey"])
+    except (bw.BitwardenError, ValueError, KeyError, TypeError):
+        raise _WrongPassword() from None
+    body = offline_copy.checked(user, s.user_key, raw)
+    if body is None:
+        s.user_key = s.private_key = None
+        return False
+    s.take_profile(body["sync"]["profile"])
+    # Kept only in this process, to log in again without a window once the server answers.
+    s.password, s.retry_at = password, time.time() + OFFLINE_RETRY_S
+    s.synced, s.seen = (body["saved"], body["sync"]), _seen(body)
+    return True
 
 
 # Built from parts: a no-file entry may hold the bare header names as field values, and the guard hook matches values.
@@ -288,13 +419,18 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
     import bitwarden as bw
 
     key = (spec["server"].rstrip("/"), spec["email"].lower())
+    import offline_copy
+
     s = _SESSIONS.get(key)
+    offline = None
     if s is not None and s.user_key is not None:
-        return s
+        if not s.offline or time.time() < s.retry_at:
+            return s
+        offline = s
     user = _account(spec)
     label = f"{spec['email']} @ {spec['server']}"
     s = bw.Session(key[0], spec["email"], _device_id(), _access_headers(spec, project, interactive))
-    password, remember, error = _remembered(user), False, ""
+    password, remember, error = offline.password if offline else _remembered(user), False, ""
     from_memory = password is not None
     for _ in range(4):
         if password is None:
@@ -332,9 +468,29 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
                     sb._kr_del(user + "#hello")
                 password, error, from_memory = None, tr("Wrong password, try again."), False
                 continue
-            raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
+            if offline is not None:
+                offline.retry_at = time.time() + OFFLINE_RETRY_S
+                return offline
+            try:
+                if not _unlock_offline(s, user, password, project, interactive):
+                    raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
+            except _WrongPassword:
+                password, error, from_memory = None, tr("Wrong password, try again."), False
+                continue
+            if remember:
+                _remember(user, password)
+            _SESSIONS[key] = s
+            sb.audit(action="unlock", vault=label, decision="ok-offline", error=str(e))
+            return s
         if remember:
             _remember(user, password)
+        # A restart must not forget what was already seen: the copy on disk is the floor for the server's revisions.
+        try:
+            body = offline_copy.checked(user, s.user_key, _read_copy(user, project, interactive))
+        except sb.Locked:
+            body = None
+        if body is not None:
+            s.seen = _seen(body)
         _SESSIONS[key] = s
         sb.audit(action="unlock", vault=label, decision="ok")
         return s
@@ -373,21 +529,52 @@ class BitwardenStore:
         self.s = None
         self.org = self.col = None
         self.items: dict[str, dict] = {}
+        self.offline_at = None
+        self.fresh = False
 
     def _sync(self, force: bool) -> dict:
-        """A recent sync of this session is reused; when the server is unreachable a read falls back to the last one."""
+        """A recent sync of this session is reused; when the server is unreachable a read falls back to the last one,
+        or to the copy on disk. offline_at is then the time that data was fetched."""
+        self.offline_at, self.fresh = None, False
         at, data = getattr(self.s, "synced", (0.0, None))
-        if force or data is None or time.time() - at > SYNC_MAX_AGE_S:
+        if self.s.offline:
+            if force:
+                raise sb.Locked(tr("The Bitwarden server is unreachable; the local copy is read-only."))
+            self.offline_at = at
+        elif force or data is None or time.time() - at > SYNC_MAX_AGE_S:
             import bitwarden as bw
             try:
                 data = self.s.sync()
                 self.s.synced = (time.time(), data)
+                self.fresh = True
             except bw.BitwardenError as e:
                 if e.status in (400, 401):
                     raise _Expired() from None
                 if data is None or force:
                     raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
+                self.offline_at = at
         return data
+
+    def _save_copy(self, data: dict, project: str | None, interactive: bool) -> None:
+        import offline_copy
+        account = _account(self.spec)
+        if sb.OFFLINE_DAYS <= 0:
+            return offline_copy.drop(account)
+        try:
+            key = _copy_key(project, interactive, create=True)
+        except sb.Locked:
+            return
+        wanted = {(v["organization"], v["collection"]) for v in registry().values()
+                  if v["type"] == "bitwarden" and _account(v) == account} | {(self.spec["organization"], self.spec["collection"])}
+        body = offline_copy.build(account, self.s, data, wanted)
+        found = offline_copy.digest(body)
+        # The vault file is saved only when something in the vaults changed on the server, not on every sync.
+        if _COPY_ANCHORS.get(_anchor_id(account)) != found:
+            try:
+                _set_anchor(project, interactive, account, found)
+            except sb.Locked:
+                return
+        offline_copy.write(account, key, self.s.user_key, body)
 
     def load(self, project: str | None, for_write: bool = False, interactive: bool = True, create_collection: bool = False) -> dict:
         import bitwarden as bw
@@ -399,7 +586,7 @@ class BitwardenStore:
             # The refresh token ran out while the tray kept the session: log in again once.
             _SESSIONS.pop((self.spec["server"].rstrip("/"), self.spec["email"].lower()), None)
             self.s = bitwarden_session(self.spec, project, interactive)
-            data = self._sync(True)
+            data = self._sync(for_write if self.s.offline else True)
         self.org = next((oid for oid, name in self.s.orgs.items() if name == self.spec["organization"]), None)
         if self.org is None:
             raise sb.Locked(tr("The Bitwarden account has no organization {org}.", org=self.spec["organization"]))
@@ -424,7 +611,9 @@ class BitwardenStore:
             if rev < seen.get(c["id"], ""):
                 # The server handed back an older copy than this session already saw: keep using nothing from it.
                 sb.audit(action="tampered", vault=self.vault, file=c["id"], decision="refused")
-                raise sb.Locked(tr("The Bitwarden server returned an older version of an entry than before; nothing was read."))
+                raise sb.Locked(tr("The Bitwarden server returned an older version of an entry than before; nothing was read. "
+                                   "If the server was restored from a backup, run: secret-broker vault logout {vault}",
+                                   vault=self.vault))
             seen[c["id"]] = rev
             if c.get("organizationId") != self.org or self.col not in (c.get("collectionIds") or []) or c.get("deletedDate") \
                     or c.get("type") not in (1, 2):
@@ -437,6 +626,9 @@ class BitwardenStore:
         for n in self.ambiguous:
             out.pop(n)
             self.items.pop(n)
+        # Only after the rollback check, so an older answer of the server never replaces a newer copy.
+        if self.fresh:
+            self._save_copy(data, project, interactive)
         return out
 
     def _entry(self, c: dict):

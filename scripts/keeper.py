@@ -15,20 +15,21 @@ from secret_broker import tr
 KEY_NAME = "secret-broker-" + hashlib.sha256(str(sb.KDBX_PATH).lower().encode()).hexdigest()[:16]
 
 
-def _state_key(kp, create: bool = False) -> bytes | None:
+def _state_key(kp, create: bool = False, name: str | None = None) -> bytes | None:
     """Kept in the vault's own CustomData, so only whoever can open the vault can sign approvals and settings."""
     from lxml.etree import SubElement
 
+    name = name or STATE_KEY_NAME
     meta = kp.tree.getroot().find("Meta")
     for item in meta.findall("CustomData/Item"):
-        if item.findtext("Key") == STATE_KEY_NAME:
+        if item.findtext("Key") == name:
             return base64.b64decode(item.findtext("Value") or "") or None
     if not create:
         return None
     key = os.urandom(32)
     data = meta.find("CustomData")
     item = SubElement(data if data is not None else SubElement(meta, "CustomData"), "Item")
-    SubElement(item, "Key").text = STATE_KEY_NAME
+    SubElement(item, "Key").text = name
     SubElement(item, "Value").text = base64.b64encode(key).decode()
     return key
 
