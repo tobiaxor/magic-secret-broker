@@ -1,8 +1,10 @@
 """On-disk copy of a Bitwarden account's last sync, kept as the server sent it (ciphertext), for reads while the server is down.
 
-The file holds what an official Bitwarden client keeps while locked: the KDF settings, the user key wrapped with the master
-password, the wrapped private key and the encrypted items. Nothing in it can be read without the master password.
+Inside is what an official Bitwarden client keeps while locked: the KDF settings, the user key wrapped with the master
+password, the wrapped private key and the encrypted items. The whole file is encrypted once more with a key kept in the
+default vault, so the file alone gives nothing to guess the master password against and shows no names of servers or accounts.
 """
+import base64
 import hashlib
 import hmac
 import json
@@ -13,7 +15,7 @@ from datetime import datetime
 
 import secret_broker as sb
 
-VERSION = 1
+VERSION = 2
 # The MAC of the copy this process last wrote or accepted: a file swapped for another one while the tray runs is refused.
 _LAST_MAC: dict[str, str] = {}
 
@@ -30,12 +32,31 @@ def _mac(user_key, body: dict) -> str:
     return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def read(account: str) -> dict | None:
-    try:
-        raw = json.loads(path(account).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def _seal(copy_key: bytes, account: str, body: dict) -> str:
+    from Cryptodome.Cipher import AES
+
+    cipher = AES.new(copy_key, AES.MODE_GCM)
+    cipher.update(account.encode("utf-8"))
+    data, tag = cipher.encrypt_and_digest(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    return json.dumps({"v": VERSION, **{k: base64.b64encode(v).decode() for k, v in
+                                        (("nonce", cipher.nonce), ("data", data), ("tag", tag))}})
+
+
+def read(account: str, copy_key: bytes | None) -> dict | None:
+    from Cryptodome.Cipher import AES
+
+    if copy_key is None:
         return None
-    if not isinstance(raw, dict) or raw.get("v") != VERSION or raw.get("account") != account \
+    try:
+        outer = json.loads(path(account).read_text(encoding="utf-8"))
+        if outer.get("v") != VERSION:
+            return None
+        cipher = AES.new(copy_key, AES.MODE_GCM, nonce=base64.b64decode(outer["nonce"]))
+        cipher.update(account.encode("utf-8"))
+        raw = json.loads(cipher.decrypt_and_verify(base64.b64decode(outer["data"]), base64.b64decode(outer["tag"])))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+    if not isinstance(raw, dict) or raw.get("account") != account \
             or not isinstance(raw.get("mac"), str) or not isinstance(raw.get("sync"), dict) \
             or not isinstance(raw.get("saved"), (int, float)) or not isinstance(raw.get("kdf"), dict) \
             or not isinstance(raw.get("key"), str) or not isinstance(raw.get("privateKey"), str) \
@@ -44,9 +65,8 @@ def read(account: str) -> dict | None:
     return raw
 
 
-def checked(account: str, user_key, raw: dict | None = None) -> dict | None:
+def checked(account: str, user_key, raw: dict | None) -> dict | None:
     """The copy, if it is the one written with this user key (and, while this process runs, the one it last saw)."""
-    raw = raw or read(account)
     if raw is None:
         return None
     body = {k: v for k, v in raw.items() if k != "mac"}
@@ -57,7 +77,7 @@ def checked(account: str, user_key, raw: dict | None = None) -> dict | None:
     return body
 
 
-def save(account: str, session, data: dict, wanted: set[tuple[str, str]]) -> None:
+def save(account: str, copy_key: bytes, session, data: dict, wanted: set[tuple[str, str]]) -> None:
     """Keeps only the collections the registered vaults use: the rest of the account never reaches the disk."""
     import bitwarden as bw
 
@@ -67,7 +87,7 @@ def save(account: str, session, data: dict, wanted: set[tuple[str, str]]) -> Non
     ids = {c["id"] for c in cols}
     profile = data.get("profile") or {}
     body = {
-        "v": VERSION, "account": account, "saved": time.time(), "kdf": session.kdf, "key": session.protected_key,
+        "account": account, "saved": time.time(), "kdf": session.kdf, "key": session.protected_key,
         "privateKey": session.protected_private_key,
         "sync": {
             "profile": {"id": profile.get("id"),
@@ -83,7 +103,7 @@ def save(account: str, session, data: dict, wanted: set[tuple[str, str]]) -> Non
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(json.dumps({**body, "mac": mac}, ensure_ascii=False))
+        f.write(_seal(copy_key, account, {**body, "mac": mac}))
     os.replace(tmp, target)
     _LAST_MAC[account] = mac
 
@@ -96,8 +116,12 @@ def drop(account: str) -> None:
         pass
 
 
-def status(account: str) -> dict | None:
-    raw = read(account)
+def status(account: str, copy_key: bytes | None) -> dict | None:
+    raw = read(account, copy_key)
     if raw is None:
-        return None
+        try:
+            # Not readable right now (the default vault is locked, or the copy belongs to another vault file).
+            return {"saved": datetime.fromtimestamp(path(account).stat().st_mtime).isoformat(timespec="seconds"), "entries": None}
+        except OSError:
+            return None
     return {"saved": datetime.fromtimestamp(raw["saved"]).isoformat(timespec="seconds"), "entries": len(raw["sync"]["ciphers"])}

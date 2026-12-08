@@ -390,6 +390,7 @@ PL = {
     'Server unreachable: the value comes from the local copy made {age} ago': 'Serwer nieosiągalny: wartość pochodzi z kopii lokalnej sprzed {age}',
     "NOTE: the server is unreachable; '{name}' comes from the local copy made {age} ago and may be out of date.": "UWAGA: serwer jest nieosiągalny; '{name}' pochodzi z kopii lokalnej sprzed {age} i może być nieaktualny.",
     'NOTE: the server of vault {vault} is unreachable; its entries come from the local copy made {age} ago.': 'UWAGA: serwer sejfu {vault} jest nieosiągalny; jego wpisy pochodzą z kopii lokalnej sprzed {age}.',
+    'The Bitwarden server is unreachable and the local copy is older than {days} days, so it is no longer used.': 'Serwer Bitwardena jest nieosiągalny, a kopia lokalna ma ponad {days} dni, więc nie jest już używana.',
     '{n} s': '{n} s',
     '{n} min': '{n} min',
     '{n} h': '{n} godz.',

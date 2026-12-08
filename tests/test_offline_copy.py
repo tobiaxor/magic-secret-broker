@@ -131,6 +131,12 @@ def restart():
     """What a new tray process starts with: no sessions, nothing remembered about the copy."""
     vaults._SESSIONS.clear()
     offline_copy._LAST_MAC.clear()
+    vaults._COPY_KEY = None
+
+
+def copy_text():
+    """The copy as the broker reads it; the file itself is encrypted with the key from the default vault."""
+    return json.dumps(offline_copy.read(ACCOUNT, vaults._copy_key(None)) or "")
 
 
 def audited(**want):
@@ -158,8 +164,14 @@ try:
     r = run(["get", "pp:Hosting/api"])
     check("online get", r["code"] == 0 and r["out"] == "api-secret-1" and dialogs == [("approve", "pp:Hosting/api", "")]
           and "local copy" not in r["err"])
-    text = COPY.read_text(encoding="utf-8") if COPY.exists() else ""
+    text = copy_text() if COPY.exists() else ""
     check("a sync writes the copy", bool(text) and api in text)
+    from pykeepass import PyKeePass
+    check("the key of the copy is kept in the default vault",
+          keeper._state_key(PyKeePass(str(sb.KDBX_PATH), password=PW), name=vaults.COPY_KEY_NAME) == vaults._COPY_KEY
+          and len(vaults._COPY_KEY) == 32)
+    on_disk = COPY.read_text(encoding="utf-8")
+    check("the file alone names nothing", not any(x in on_disk + COPY.name for x in (EMAIL, "vw.offline.test", "Panpower", api, "kdf", "user-1")))
     check("the copy holds no plain values or names", not any(x in text for x in ("api-secret-1", "second-secret-2", "Hosting/api", BWPW)))
     check("the copy holds only the registered collection", foreign not in text and server.cols["other"] not in text)
     st = json.loads(run(["vault", "list"])["out"])["vaults"]["pp"]["offline_copy"]
@@ -224,7 +236,7 @@ try:
     r = run(["get", "pp:Hosting/api"])
     check("server back: logs in again and reads the new value", r["code"] == 0 and r["out"] == "api-secret-2"
           and "local copy" not in r["err"] and not next(iter(vaults._SESSIONS.values())).offline)
-    check("the copy follows the sync", server.ciphers[api]["revisionDate"] in COPY.read_text(encoding="utf-8"))
+    check("the copy follows the sync", server.ciphers[api]["revisionDate"] in copy_text())
 
     newest = json.loads(json.dumps(server.ciphers[api]))
     kept = COPY.read_text(encoding="utf-8")
@@ -240,10 +252,10 @@ try:
     check("the newer entry reads again", run(["get", "pp:Hosting/api"])["out"] == "api-secret-2")
 
     server.down = True
-    data = json.loads(COPY.read_text(encoding="utf-8"))
+    data = offline_copy.read(ACCOUNT, vaults._copy_key(None))
     a, b = (next(c for c in data["sync"]["ciphers"] if c["id"] == i) for i in (api, next(i for i in server.ciphers if i not in (api, foreign))))
     a["login"]["password"], b["login"]["password"] = b["login"]["password"], a["login"]["password"]
-    COPY.write_text(json.dumps(data), encoding="utf-8")
+    COPY.write_text(offline_copy._seal(vaults._copy_key(None), ACCOUNT, data), encoding="utf-8")
     restart()
     n = len(audited(action="tampered", file=COPY.name))
     r = run(["get", "pp:Hosting/api"])
@@ -251,6 +263,15 @@ try:
           and len(audited(action="tampered", file=COPY.name)) == n + 1)
     COPY.write_text(kept, encoding="utf-8")
     check("the intact copy still reads", run(["get", "pp:Hosting/api"])["out"] == "api-secret-2")
+    restart()
+    vaults._COPY_KEY = os.urandom(32)
+    check("a copy is useless with another vault's key", run(["get", "pp:Hosting/api"])["code"] == sb.EXIT_LOCKED)
+    restart()
+    days, sb.OFFLINE_DAYS = sb.OFFLINE_DAYS, 1e-9
+    r = run(["get", "pp:Hosting/api"])
+    check("a copy past its age limit is not used", r["code"] == sb.EXIT_LOCKED and r["out"] == "" and "older than" in r["err"])
+    sb.OFFLINE_DAYS = days
+    run(["get", "pp:Hosting/api"])
     server.down = False
     next(iter(vaults._SESSIONS.values())).retry_at = 0
     server.ciphers[api]["login"]["password"] = bw.encrypt(server.org_key, "api-secret-3")
@@ -268,12 +289,19 @@ try:
     run(["vault", "add", "pq", "--server", URL, "--email", EMAIL, "--org", "Panpower", "--collection", "other"])
     next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
     run(["get", "pp:Hosting/api"])
-    check("a second vault of the account joins the copy", foreign in COPY.read_text(encoding="utf-8"))
+    check("a second vault of the account joins the copy", foreign in copy_text())
     run(["vault", "remove", "pq"])
     check("vault remove deletes the copy", not COPY.exists())
     next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
     run(["get", "pp:Hosting/api"])
-    check("the next sync writes it again without the removed vault", COPY.exists() and foreign not in COPY.read_text(encoding="utf-8"))
+    check("the next sync writes it again without the removed vault", COPY.exists() and foreign not in copy_text() and api in copy_text())
+    sb.OFFLINE_DAYS = 0
+    next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
+    run(["get", "pp:Hosting/api"])
+    check("offline_days 0 keeps no copy", not COPY.exists())
+    sb.OFFLINE_DAYS = days
+    next(iter(vaults._SESSIONS.values())).synced = (0.0, None)
+    run(["get", "pp:Hosting/api"])
     run(["vault", "logout", "pp"])
     check("vault logout deletes the copy and the password", not COPY.exists() and sb._kr_get(ACCOUNT) is None and not vaults._SESSIONS
           and json.loads(run(["vault", "list"])["out"])["vaults"]["pp"]["offline_copy"] is None)

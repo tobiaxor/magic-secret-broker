@@ -245,15 +245,42 @@ def forget_account(spec: dict) -> None:
     drop_copy(spec)
 
 
+COPY_KEY_NAME = "secret-broker.offline-copy-key"
+_COPY_KEY: bytes | None = None
+
+
+def _copy_key(project: str | None, interactive: bool = True, create: bool = False) -> bytes | None:
+    """The key that encrypts the copies on disk lives inside the default vault: a copy taken without that vault is noise."""
+    global _COPY_KEY
+    if _COPY_KEY is None:
+        import keeper
+        store = KdbxStore(DEFAULT, registry()[DEFAULT])
+        store.load(project, interactive=interactive)
+        key = keeper._state_key(store.kp, name=COPY_KEY_NAME)
+        if key is None and create:
+            with sb.file_lock(lock_name(DEFAULT), 15):
+                store.load(project, for_write=True, interactive=interactive)
+                key = keeper._state_key(store.kp, name=COPY_KEY_NAME)
+                if key is None:
+                    key = keeper._state_key(store.kp, create=True, name=COPY_KEY_NAME)
+                    sb.save_vault(store.kp)
+        _COPY_KEY = key
+    return _COPY_KEY
+
+
 def drop_copy(spec: dict) -> None:
     """The copy covers every vault of the account; the next sync writes it again for the vaults still registered."""
     import offline_copy
     offline_copy.drop(_account(spec))
 
 
-def copy_status(spec: dict) -> dict | None:
+def copy_status(spec: dict, project: str | None) -> dict | None:
     import offline_copy
-    return offline_copy.status(_account(spec))
+    try:
+        key = _copy_key(project, interactive=False)
+    except sb.Locked:
+        key = None
+    return offline_copy.status(_account(spec), key)
 
 
 def _seen(body: dict) -> dict:
@@ -264,13 +291,16 @@ class _WrongPassword(Exception):
     pass
 
 
-def _unlock_offline(s, user: str, password: str) -> bool:
+def _unlock_offline(s, user: str, password: str, project: str | None, interactive: bool) -> bool:
     import bitwarden as bw
     import offline_copy
 
-    raw = offline_copy.read(user)
+    raw = offline_copy.read(user, _copy_key(project, interactive))
     if raw is None:
         return False
+    if time.time() - raw["saved"] > sb.OFFLINE_DAYS * 86400:
+        raise sb.Locked(tr("The Bitwarden server is unreachable and the local copy is older than {days} days, so it is no "
+                           "longer used.", days=f"{sb.OFFLINE_DAYS:g}"))
     try:
         s.unlock_offline(password, raw["kdf"], raw["key"], raw["privateKey"])
     except (bw.BitwardenError, ValueError, KeyError, TypeError):
@@ -360,7 +390,7 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
                 offline.retry_at = time.time() + OFFLINE_RETRY_S
                 return offline
             try:
-                if not _unlock_offline(s, user, password):
+                if not _unlock_offline(s, user, password, project, interactive):
                     raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
             except _WrongPassword:
                 password, error, from_memory = None, tr("Wrong password, try again."), False
@@ -373,7 +403,10 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
         if remember:
             _remember(user, password)
         # A restart must not forget what was already seen: the copy on disk is the floor for the server's revisions.
-        body = offline_copy.checked(user, s.user_key)
+        try:
+            body = offline_copy.checked(user, s.user_key, offline_copy.read(user, _copy_key(project, interactive)))
+        except sb.Locked:
+            body = None
         if body is not None:
             s.seen = _seen(body)
         _SESSIONS[key] = s
@@ -432,12 +465,18 @@ class BitwardenStore:
                 self.offline_at = at
         return data
 
-    def _save_copy(self, data: dict) -> None:
+    def _save_copy(self, data: dict, project: str | None, interactive: bool) -> None:
         import offline_copy
         account = _account(self.spec)
+        if sb.OFFLINE_DAYS <= 0:
+            return offline_copy.drop(account)
+        try:
+            key = _copy_key(project, interactive, create=True)
+        except sb.Locked:
+            return
         wanted = {(v["organization"], v["collection"]) for v in registry().values()
                   if v["type"] == "bitwarden" and _account(v) == account} | {(self.spec["organization"], self.spec["collection"])}
-        offline_copy.save(account, self.s, data, wanted)
+        offline_copy.save(account, key, self.s, data, wanted)
 
     def load(self, project: str | None, for_write: bool = False, interactive: bool = True, create_collection: bool = False) -> dict:
         import bitwarden as bw
@@ -491,7 +530,7 @@ class BitwardenStore:
             self.items.pop(n)
         # Only after the rollback check, so an older answer of the server never replaces a newer copy.
         if self.fresh:
-            self._save_copy(data)
+            self._save_copy(data, project, interactive)
         return out
 
     def _entry(self, c: dict):

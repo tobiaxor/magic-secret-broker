@@ -59,6 +59,11 @@ KDBX_PATH = Path(os.path.expanduser(_setting("SECRET_BROKER_KDBX", "vault", str(
 KEYFILE = _setting("SECRET_BROKER_KEYFILE", "keyfile", None) or None
 # Windows scheduled task run after each vault write (e.g. an off-site backup); empty disables it.
 BACKUP_TASK = _setting("SECRET_BROKER_BACKUP_TASK", "backup_task", "")
+try:
+    # How long a copy of a Bitwarden vault on disk may answer reads after its last sync; 0 keeps no copy at all.
+    OFFLINE_DAYS = max(0.0, float(_setting("SECRET_BROKER_OFFLINE_DAYS", "offline_days", 14)))
+except (TypeError, ValueError):
+    OFFLINE_DAYS = 14.0
 LANG = (_setting("SECRET_BROKER_LANG", "lang", "") or _ui_language()).lower()[:2]
 
 
@@ -1997,7 +2002,7 @@ def cmd_vault(args) -> int:
     everywhere = vaults.bindings().get(vaults.ALL_PROJECTS, {"vaults": []})["vaults"]
     out = {"project": project, "vaults": {k: {**v, "where": vaults.describe(v), "in_project": k == vaults.DEFAULT or k in here,
                                               "all_projects": k == vaults.DEFAULT or k in everywhere,
-                                              **({"offline_copy": vaults.copy_status(v)} if v["type"] == "bitwarden" else {})}
+                                              **({"offline_copy": vaults.copy_status(v, project)} if v["type"] == "bitwarden" else {})}
                                           for k, v in reg.items()}}
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
