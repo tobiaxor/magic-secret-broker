@@ -215,6 +215,7 @@ try:
     run(["vault", "unbind", "lb", "--all-projects"])
     check("unbind for every project", vaults.bound(elsewhere, False) == [])
 
+    run(["set", "Move/one", "--stdin"], stdin=b"one-old")
     run(["set", "Move/one", "--stdin", "--username", "u1"], stdin=b"one-value")
     run(["set", "Move/two", "--stdin"], stdin=b"two-value")
     run(["set", "lb:Move/two", "--stdin"], stdin=b"two-value")
@@ -237,10 +238,39 @@ try:
           and not dialogs and sb.has_always(str(project), "lb:Move/one") and not sb.has_always(str(project), "Move/one"))
     check("a program's grant follows the moved entry", sb.known_program("prog-1", "get lb:Move/one") is not None
           and sb.known_program("prog-1", "get Move/one") is None)
+    kpl = PyKeePass(str(SECOND), password=PW2)
+    moved = kpl.find_entries(title="one", first=True)
+    check("a move into a .kdbx vault carries the entry's history",
+          [(h.password, h.username) for h in moved.history] == [("one-old", None)] and moved.password == "one-value")
+    check("a written vault keeps every version", [kpl.tree.find("Meta/" + t).text for t in ("HistoryMaxItems", "HistoryMaxSize")] == ["-1", "-1"])
     kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
     check("originals wait in the recycle bin", {e.title for e in kpd.recyclebin_group.entries} >= {"one", "two"})
     r = run(["migrate", "--from", "default", "--to", "lb", "--prefix", "Move", "--move"])
     check("repeated move has nothing to do", r["code"] == 0 and json.loads(r["out"])["copy"] == [])
+
+    import bitwarden as bw
+    plain = bw.decrypt_str
+    bw.decrypt_str = lambda _k, v: v
+    try:
+        bws = vaults.BitwardenStore("x", {})
+        bws.s = types.SimpleNamespace(item_key=lambda c: None)
+        bws.items["H/x"] = {"creationDate": "2026-01-01T00:00:00Z", "passwordHistory": [
+            {"password": "p2", "lastUsedDate": "2026-03-01T00:00:00.000Z"},
+            {"password": "p1", "lastUsedDate": "2026-02-01T00:00:00.000Z"}], "fields": [
+            {"name": vaults.HISTORY_FIELD, "value": json.dumps([{"date": "2026-03-01T00:00:00.500Z", "fields": {"username": "u-old"}}])}]}
+        cur = types.SimpleNamespace(username="u-new", password="p3", url=None, notes=None, custom_properties={"token": "t"})
+        got = bws.versions("H/x", cur)
+    finally:
+        bw.decrypt_str = plain
+    check("Bitwarden history rebuilt oldest first, one write = one version",
+          [({f: v for f, v, _s in vs}, t.month) for t, vs in got]
+          == [({"username": "u-old", "password": "p1", "token": "t"}, 1), ({"username": "u-old", "password": "p2", "token": "t"}, 2)])
+    lbs = vaults.store_for("lb", vaults.registry()["lb"])
+    lbs.load(None, for_write=True)
+    lbs.write("H/x", sb._all_values(cur), False, got)
+    hx = PyKeePass(str(SECOND), password=PW2).find_entries(title="x", first=True)
+    check("rebuilt history lands in the .kdbx entry", [(h.password, h.username, h.mtime.month) for h in hx.history]
+          == [("p1", "u-old", 1), ("p2", "u-old", 2)] and (hx.password, hx.username, hx.get_custom_property("token")) == ("p3", "u-new", "t"))
 
     kpd = PyKeePass(str(sb.KDBX_PATH), password=PW)
     kpd.add_entry(sb.ensure_group(kpd, ["CF"]), "vw-access", "client-id-1", "client-secret-1")

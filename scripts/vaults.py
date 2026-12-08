@@ -171,11 +171,25 @@ class KdbxStore:
                                     keyfile=self.spec.get("keyfile"), label=f"{self.vault}: {self.spec['path']}")
         return sb.vault_entries(self.kp)
 
-    def write(self, name: str, values: list[tuple[str, str, bool]], add_no_file: bool) -> None:
+    keeps_history = True
+
+    def versions(self, name: str, entry) -> list:
+        """[(modified, values)], oldest first."""
+        return [(h.mtime, sb._all_values(h)) for h in entry.history]
+
+    def write(self, name: str, values: list[tuple[str, str, bool]], add_no_file: bool, history=()) -> None:
+        """`history` (from versions()) is replayed only into a new entry."""
         entry = sb.vault_entries(self.kp).get(name)
         if entry is None:
             parts = name.split("/")
             entry = self.kp.add_entry(sb.ensure_group(self.kp, parts[:-1]), parts[-1], "", "")
+            for when, old in history:
+                _replace_fields(entry, old)
+                if when is not None:
+                    entry.mtime = when
+                entry.save_history()
+            if history:
+                _replace_fields(entry, [])
         else:
             entry.save_history()
         for field, value, sensitive in values:
@@ -193,6 +207,18 @@ class KdbxStore:
         for n in names:
             sb.trash_entry(self.kp, entries[n])
         sb.save_vault(self.kp)
+
+
+def _replace_fields(entry, values: list[tuple[str, str, bool]]) -> None:
+    given = {f for f, _v, _s in values}
+    for field, attr in sb.STANDARD_FIELDS.items():
+        if field not in given and getattr(entry, attr):
+            setattr(entry, attr, "")
+    for k in list(entry.custom_properties):
+        if k not in given:
+            entry.delete_custom_property(k)
+    for field, value, sensitive in values:
+        sb.set_field(entry, field, value, sensitive)
 
 
 _SESSIONS: dict[tuple[str, str], object] = {}
@@ -483,6 +509,14 @@ class _Expired(Exception):
     pass
 
 
+def _parse_time(value) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -618,7 +652,43 @@ class BitwardenStore:
             url=bw.decrypt_str(k, uris[0].get("uri")) if uris else None, notes=bw.decrypt_str(k, c.get("notes")),
             custom_properties=fields, tags=tags, revision=c.get("revisionDate"), id=c["id"])
 
-    def write(self, name: str, values: list[tuple[str, str, bool]], add_no_file: bool) -> None:
+    keeps_history = False
+
+    def versions(self, name: str, entry) -> list:
+        """[(modified, values)], oldest first, rebuilt from the password history and the broker's field history.
+        A version's time is when it was set, i.e. when the one before it was replaced."""
+        import bitwarden as bw
+
+        c = self.items[name]
+        k = self.s.item_key(c)
+        events = [(p.get("lastUsedDate"), {"password": bw.decrypt_str(k, p.get("password"))}) for p in c.get("passwordHistory") or []]
+        for f in c.get("fields") or []:
+            if bw.decrypt_str(k, f.get("name")) == HISTORY_FIELD:
+                try:
+                    hist = json.loads(bw.decrypt_str(k, f.get("value")) or "[]")
+                except ValueError:
+                    hist = []
+                events += [(h.get("date"), h["fields"]) for h in hist if isinstance(h, dict) and isinstance(h.get("fields"), dict)]
+        timed = sorted(((t, prev) for t, prev in ((_parse_time(t), prev) for t, prev in events) if t is not None),
+                       key=lambda e: e[0], reverse=True)
+        events = []
+        for t, prev in timed:  # one write logs its password and its other fields a moment apart
+            if events and (events[-1][0] - t).total_seconds() < 2:
+                events[-1] = (t, {**events[-1][1], **prev})
+            else:
+                events.append((t, prev))
+        state = {f: (v, s) for f, v, s in sb._all_values(entry)}
+        out = []
+        for i, (_t, prev) in enumerate(events):
+            for f, v in prev.items():
+                if isinstance(v, str) and v:
+                    sensitive = state[f][1] if f in state else f.lower() not in sb.STANDARD_FIELDS or f.lower() == "password"
+                    state[f] = (v, sensitive)
+            when = events[i + 1][0] if i + 1 < len(events) else _parse_time(c.get("creationDate"))
+            out.append((when, [(f, v, s) for f, (v, s) in state.items()]))
+        return out[::-1]
+
+    def write(self, name: str, values: list[tuple[str, str, bool]], add_no_file: bool, history=()) -> None:
         import bitwarden as bw
 
         if name in self.ambiguous:
