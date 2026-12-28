@@ -25,6 +25,7 @@ STARTUP_LOOKBACK_S = 30
 HISTORY_LIMIT = 500
 POPUP_SHOW_MS = 7000
 POPUP_MAX = 3
+POPUP_REPEAT_S = 10
 NOTIFY_ACCENT = "#d97706"
 
 DECISIONS = {
@@ -135,6 +136,23 @@ def notification_text(e: dict) -> tuple[str, str]:
         sub.append(e["reason"])
     text = "  ·  ".join(x for x in sub if x)
     return title, text if len(text) <= 90 else text[:89] + "…"
+
+
+class RepeatFilter:
+    """Drops a repeated read shown in the last POPUP_REPEAT_S seconds, whatever its reason; every save is a real change, so it always shows."""
+
+    def __init__(self):
+        self.shown: dict[tuple, float] = {}
+
+    def allow(self, e: dict, now: float) -> bool:
+        if e.get("action") == "set":
+            return True
+        self.shown = {k: t for k, t in self.shown.items() if now - t < POPUP_REPEAT_S}
+        key = (e.get("project"), e.get("secret"), _fields(e))
+        if key in self.shown:
+            return False
+        self.shown[key] = now
+        return True
 
 
 def _work_area() -> tuple[int, int, int, int]:
@@ -705,6 +723,8 @@ def main() -> int:
     sb.VAULT_PROVIDER = keeper.KEEPER.vault
     keeper.KEEPER.pump = root.update
 
+    repeats = RepeatFilter()
+
     def poll_loop():
         while True:
             time.sleep(POLL_S)
@@ -714,7 +734,7 @@ def main() -> int:
                     continue
                 s = sb.load_settings()
                 for e in events:
-                    if e.get("decision") == "notified" and sb.popup_wanted(s, e.get("secret", "")):
+                    if e.get("decision") == "notified" and sb.popup_wanted(s, e.get("secret", "")) and repeats.allow(e, time.monotonic()):
                         calls.put(lambda e=e: popups.show(e))
                 calls.put(window.refresh)
             except Exception:  # noqa: BLE001 - a bad audit line must not kill the tray

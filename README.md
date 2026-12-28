@@ -84,7 +84,7 @@ Opened from the tray, the window unlocks with the remembered master password, or
 
 ### Notify-only mode and the tray icon
 
-In `notify` mode a secret without a standing approval is released at once, and a small card slides into the bottom-right corner with the secret, project, field and reason. It makes no sound, never takes the keyboard focus and fades out after a few seconds (hover to keep it). Click it to open the history at that request. If the tray icon cannot be started, the broker falls back to the approval window. Secrets with an "always" or "24 hours" approval never ask and never notify.
+In `notify` mode a secret without a standing approval is released at once, and a small card slides into the bottom-right corner with the secret, project, field and reason. It makes no sound, never takes the keyboard focus and fades out after a few seconds (hover to keep it). A repeated read of the same secret and field in the same project shows no second card for 10 seconds; the history still lists every use. Click a card to open the history at that request. If the tray icon cannot be started, the broker falls back to the approval window. Secrets with an "always" or "24 hours" approval never ask and never notify.
 
 ![notification](docs/images/tray-popup.png)
 
