@@ -194,6 +194,32 @@ try:
     check("server down, tray still running: the last sync answers and says so", r["code"] == 0 and r["out"] == "api-secret-1"
           and "local copy made 5 min ago" in r["err"] and dialogs == [("approve", "pp:Hosting/api", "5 min")])
 
+    # Beside an open window: the network may not freeze it.
+    tries = []
+    real_request = server.request
+    server.request = lambda session, *a, **kw: (tries.append(session.timeout), real_request(session, *a, **kw))[1]
+
+    def beside(name):
+        with sb.without_windows():
+            return run(["get", name])
+
+    live.sync_retry_at = 0.0
+    first, second = beside("pp:Hosting/api"), beside("pp:Hosting/second")
+    check("beside a window: one short try, then the last sync", first["out"] == "api-secret-1" and second["out"] == "second-secret-2"
+          and tries == [vaults.BESIDE_WINDOW_TIMEOUT_S] and "local copy made" in second["err"])
+    check("the short limit does not stay", live.timeout == bw.TIMEOUT)
+    kept = dict(vaults._SESSIONS)
+    vaults._SESSIONS.clear()
+    tries.clear()
+    try:
+        beside("pp:Hosting/api")
+        waits = False
+    except sb.NeedsWindow:
+        waits = True
+    check("beside a window: logging in waits for its turn", waits and not tries and sb._kr_get(ACCOUNT) == BWPW)
+    vaults._SESSIONS.update(kept)
+    server.request = real_request
+
     restart()
     logins.clear()
     r = run(["get", "pp:Hosting/api"])

@@ -272,7 +272,8 @@ class _Dialog:
 
     def abandon(self) -> bool:
         """Nobody waits for the answer any more: closing counts as a refusal. A window with typed text stays."""
-        if self.theme not in ("approve", "program"):
+        # Already closed but still on the stack, when something nested on top of it keeps the event loop.
+        if self.theme not in ("approve", "program") or not self.root.winfo_exists():
             return False
         self.root.destroy()
         return True
@@ -1142,7 +1143,8 @@ def file_lock(name: str, timeout: float):
     """Several agents can run the broker at once; one writer at a time per lock. Reentrant within a process."""
     # Keyed by thread: the tray writes state from both the Tk and the menu thread, and one must not ride on the other's lock.
     key = (threading.get_ident(), name)
-    if ATTEMPT is not None and key in ATTEMPT.foreign:
+    attempt = ATTEMPT if ATTEMPT is not None and ATTEMPT.thread == key[0] else None
+    if attempt is not None and key in attempt.foreign:
         raise Locked(tr("Another secret-broker process is busy; try again."))
     if _held.get(key):
         _held[key] += 1
@@ -1155,7 +1157,7 @@ def file_lock(name: str, timeout: float):
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     f = open(STATE_DIR / f".{name}.lock", "a+b")
-    deadline = time.time() + timeout
+    deadline = time.time() + (timeout if attempt is None else min(timeout, 1))
     while True:
         try:
             f.seek(0)
@@ -1164,6 +1166,8 @@ def file_lock(name: str, timeout: float):
         except OSError:
             if time.time() > deadline:
                 f.close()
+                if attempt is not None:
+                    raise NeedsWindow
                 raise Locked(tr("Another secret-broker process is busy; try again."))
             time.sleep(0.1)
     _held[key] = 1

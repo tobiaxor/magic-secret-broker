@@ -14,7 +14,7 @@ SCRIPTS = str(Path(__file__).resolve().parents[1] / "scripts")
 sys.path.insert(0, SCRIPTS)
 
 import tkinter as tk
-from pykeepass import create_database
+from pykeepass import PyKeePass, create_database
 
 import keeper
 import secret_broker as sb
@@ -148,6 +148,16 @@ def scenario():
     press("Always in this project")
     check("a lasting consent also covers the one who waited", until(lambda: a.resp and b.resp) and a.out == b.out == "value-C" and sb.WINDOW is None)
 
+    a = Client(["get", "A"], "asks")
+    window()
+    b, c = Client(["get", "B"], "asks"), Client(["get", "A"], "asks")
+    spin(1.5)
+    press("Always in this project")
+    check("tried again after an answer, even behind another window", until(lambda: c.resp) and c.out == "value-A" and b.resp is None)
+    press("Deny")
+    until(lambda: b.resp)
+    on_tk(lambda: sb.revoke(sb.project_root(project["asks"]), "A"))
+
     s = Client(["get", "A"], who=stranger("s1"))
     window()
     other = Client(["get", "A"], who=stranger("s2"))
@@ -161,9 +171,9 @@ def scenario():
     window()
     s = Client(["get", "A"], who=stranger("s1"))
     check("a remembered program is answered beside a window", until(lambda: s.resp) and s.out == "value-A")
+    n = len(rows(action="program", decision="remembered"))
     s = Client(["get", "A"], "asks", who=stranger("s1"))
     spin(0.5)
-    n = len(rows(action="program", decision="remembered"))
     press("Deny")
     window()
     press("Deny")
@@ -189,9 +199,27 @@ def scenario():
             except sb.Locked:
                 return "refused"
 
+    def menu():
+        with sb.without_windows():
+            seen = []
+
+            def other():
+                try:
+                    with sb.file_lock("vault", 0.1):
+                        pass
+                except BaseException as e:  # noqa: BLE001
+                    seen.append(type(e))
+
+            t = threading.Thread(target=other)
+            t.start()
+            t.join()
+            return seen
+
+    check("another thread's lock wait is not part of the attempt", on_tk(menu) == [sb.Locked])
     check("an attempt cannot ride on the vault lock of the waiting save", "vault" in {k[1] for k in sb._held} and on_tk(ride) == "refused")
     press("Save")
-    check("the save itself is untouched", until(lambda: store.resp) and store.resp["code"] == 0 and store.out)
+    check("the save itself is untouched", until(lambda: store.resp) and store.resp["code"] == 0 and store.out
+          and sb.vault_entries(PyKeePass(str(sb.KDBX_PATH), password="pw"))["New"].password == store.out)
     window()
     press("Deny")
     check("the queue moves on in order", until(lambda: change.resp and mode.resp) and change.resp["code"] == sb.EXIT_DENIED)
@@ -204,6 +232,23 @@ def scenario():
     check("the window closes when its client dies", until(lambda: sb.WINDOW is None and gone.resp, 3) and gone.resp["code"] == sb.EXIT_DENIED)
     check("a dead client in the queue opens nothing", until(lambda: waiting.resp) and not waiting.resp["ok"] and sb.WINDOW is None)
     check("the log says why", len(rows(action="abandoned")) == 1)
+
+    gone = Client(["get", "B"], "asks")
+    window()
+    n, nested = len(rows(action="abandoned")), []
+
+    def on_top():
+        end = time.monotonic() + 2.5
+        while time.monotonic() < end:
+            root.update()
+            time.sleep(0.005)
+        nested.append(True)
+
+    calls.put(on_top)
+    gone.here = False
+    fine = Client(["get", "A"])
+    check("a prompt on top of the closed window: reads go on", until(lambda: fine.resp, 2.2) and not nested and fine.out == "value-A")
+    check("and it is logged once", until(lambda: nested and gone.resp) and len(rows(action="abandoned")) == n + 1)
     typing = Client(["ask", "Fresh"], "asks")
     window()
     typing.here = False

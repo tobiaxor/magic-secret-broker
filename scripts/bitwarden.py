@@ -148,6 +148,7 @@ class Session:
         self.kdf: dict | None = None
         self.protected_key = self.protected_private_key = ""
         self.offline = False
+        self.timeout = TIMEOUT
 
     def _request(self, method: str, path: str, body=None, form: dict | None = None, auth: bool = True):
         # Cloudflare's Browser Integrity Check answers urllib's default User-Agent with 403 (error 1010).
@@ -167,7 +168,7 @@ class Session:
             headers["Authorization"] = "Bearer " + self.access_token
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT, context=SSL_CONTEXT) as r:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=SSL_CONTEXT) as r:
                 raw = r.read()
                 if urllib.parse.urlsplit(r.geturl()).netloc != urllib.parse.urlsplit(self.base).netloc:
                     raise BitwardenError(f"{method} {path}: {ACCESS_REFUSED}", 403)
