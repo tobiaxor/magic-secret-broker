@@ -34,6 +34,7 @@ for _fn, _args, _res in (
     (_k32.ReadFile, [_H, _P, _D, ctypes.POINTER(_D), _P], _B),
     (_k32.WriteFile, [_H, _P, _D, ctypes.POINTER(_D), _P], _B),
     (_k32.FlushFileBuffers, [_H], _B),
+    (_k32.PeekNamedPipe, [_H, _P, _D, _P, _P, _P], _B),
     (_k32.WaitNamedPipeW, [wintypes.LPCWSTR, _D], _B),
     (_adv.OpenProcessToken, [_H, _D, ctypes.POINTER(_H)], _B),
     (_adv.GetTokenInformation, [_H, ctypes.c_int, _P, _D, ctypes.POINTER(_D)], _B),
@@ -48,6 +49,7 @@ PIPE_TYPE_MESSAGE = 0x4
 PIPE_READMODE_MESSAGE = 0x2
 PIPE_REJECT_REMOTE_CLIENTS = 0x8
 ERROR_PIPE_CONNECTED = 535
+ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED = 109, 233
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 
@@ -197,13 +199,19 @@ def _client(h):
     return caller.Caller(pid.value)
 
 
+def _connected(h) -> bool:
+    """False once the client has closed its end, normally because it was killed."""
+    return bool(_k32.PeekNamedPipe(h, None, 0, None, None, None)) \
+        or ctypes.get_last_error() not in (ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED)
+
+
 def _admitted(who, name: str) -> bool:
     if who is None or who.agent:
         return who is not None
     return (sb.known_program(who.id, sb.program_scope("get", name)) or {}).get("decision") == "allow"
 
 
-def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: None) -> dict:
+def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: None, alive=lambda: True) -> dict:
     try:
         req = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -222,7 +230,7 @@ def _handle(cache: Cache, raw: bytes, on_show=None, on_run=None, client=lambda: 
         on_show()
         return {"ok": True}
     if op == "run" and on_run is not None and isinstance(req.get("argv"), list) and isinstance(req.get("cwd"), str):
-        return on_run({**req, "caller": client()})
+        return on_run({**req, "caller": client(), "alive": alive})
     return {"ok": False, "reason": "bad request"}
 
 
@@ -260,7 +268,7 @@ def _answer(h, cache: Cache, on_show, on_run) -> None:
         if not _k32.ReadFile(h, ctypes.cast(buf, ctypes.c_void_p), MAX_MSG, ctypes.byref(got), None):
             return
         try:
-            resp = _handle(cache, buf.raw[:got.value], on_show, on_run, lambda: _client(h))
+            resp = _handle(cache, buf.raw[:got.value], on_show, on_run, lambda: _client(h), lambda: _connected(h))
         except Exception as e:  # noqa: BLE001 - one bad request must not stop the server
             resp = {"ok": False, "reason": "error", "detail": type(e).__name__}
         data = json.dumps(resp, ensure_ascii=False).encode("utf-8")

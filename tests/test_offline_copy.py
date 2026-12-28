@@ -3,7 +3,7 @@
 Run: <venv python> -E -s tests/test_offline_copy.py  (Windows; writes test entries to Credential Manager and removes them)
 The server is a fake behind bitwarden.Session._request, so no network is needed.
 """
-import base64, json, os, sys, tempfile, time, types, uuid
+import base64, json, os, socket, sys, tempfile, time, types, uuid
 from pathlib import Path
 
 work = Path(tempfile.mkdtemp(prefix="sboffline-"))
@@ -95,6 +95,7 @@ class Server:
 
 
 server = Server()
+real_http = bw.Session._request
 bw.Session._request = lambda self, method, path, body=None, form=None, auth=True: server.request(self, method, path, body, form, auth)
 
 
@@ -193,6 +194,52 @@ try:
     r = run(["get", "pp:Hosting/api"])
     check("server down, tray still running: the last sync answers and says so", r["code"] == 0 and r["out"] == "api-secret-1"
           and "local copy made 5 min ago" in r["err"] and dialogs == [("approve", "pp:Hosting/api", "5 min")])
+
+    # Beside an open window: the network may not freeze it.
+    tries = []
+    real_request = server.request
+    server.request = lambda session, *a, **kw: (tries.append(session.timeout), real_request(session, *a, **kw))[1]
+
+    def beside(name):
+        with sb.without_windows():
+            return run(["get", name])
+
+    live.sync_retry_at = 0.0
+    first, second = beside("pp:Hosting/api"), beside("pp:Hosting/second")
+    check("beside a window: one short try, then the last sync", first["out"] == "api-secret-1" and second["out"] == "second-secret-2"
+          and tries == [vaults.BESIDE_WINDOW_TIMEOUT_S] and "local copy made" in second["err"])
+    check("the short limit does not stay", live.timeout == bw.TIMEOUT)
+    server.down = False
+    live.sync_retry_at = 0.0
+    run(["get", "pp:Hosting/api"])
+    server.down = True
+    r = beside("pp:Hosting/api")
+    check("a server that is back is no longer called unreachable", r["out"] == "api-secret-1" and "local copy" not in r["err"])
+    live.synced, live.sync_retry_at = (time.time() - 300, live.synced[1]), time.time() + 60
+    server.down = False
+    run(["get", "pp:Hosting/api"])
+    check("a good sync ends the pause", live.sync_retry_at == 0.0)
+    server.down = True
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        s = bw.Session(f"http://127.0.0.1:{silent.getsockname()[1]}", EMAIL, "d", {})
+        s.timeout = 0.3
+        try:
+            real_http(s, "GET", "/x", auth=False)
+            error = None
+        except Exception as e:  # noqa: BLE001
+            error = type(e)
+    check("a server that connects but does not answer counts as unreachable", error is bw.BitwardenError)
+    kept = dict(vaults._SESSIONS)
+    vaults._SESSIONS.clear()
+    tries.clear()
+    try:
+        beside("pp:Hosting/api")
+        waits = False
+    except sb.NeedsWindow:
+        waits = True
+    check("beside a window: logging in waits for its turn", waits and not tries and sb._kr_get(ACCOUNT) == BWPW)
+    vaults._SESSIONS.update(kept)
+    server.request = real_request
 
     restart()
     logins.clear()

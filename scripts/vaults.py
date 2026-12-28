@@ -23,6 +23,7 @@ HISTORY_FIELD = "secret-broker:history"
 HISTORY_KEEP = 5
 SYNC_MAX_AGE_S = 20
 OFFLINE_RETRY_S = 60
+BESIDE_WINDOW_TIMEOUT_S = 3
 
 
 # ---- registry and bindings -------------------------------------------------------------------------------------------
@@ -427,6 +428,11 @@ def bitwarden_session(spec: dict, project: str | None, interactive: bool = True)
         if not s.offline or time.time() < s.retry_at:
             return s
         offline = s
+    if sb.ATTEMPT is not None:
+        # Logging in takes several requests and may ask for the password; an open window must not freeze for that.
+        if offline is not None:
+            return offline
+        raise sb.NeedsWindow
     user = _account(spec)
     label = f"{spec['email']} @ {spec['server']}"
     s = bw.Session(key[0], spec["email"], _device_id(), _access_headers(spec, project, interactive))
@@ -542,17 +548,28 @@ class BitwardenStore:
                 raise sb.Locked(tr("The Bitwarden server is unreachable; the local copy is read-only."))
             self.offline_at = at
         elif force or data is None or time.time() - at > SYNC_MAX_AGE_S:
+            if sb.ATTEMPT is not None and time.time() < getattr(self.s, "sync_retry_at", 0.0):
+                if data is None or force:
+                    raise sb.NeedsWindow
+                self.offline_at = at
+                return data
             import bitwarden as bw
             try:
+                self.s.timeout = bw.TIMEOUT if sb.ATTEMPT is None else BESIDE_WINDOW_TIMEOUT_S
                 data = self.s.sync()
-                self.s.synced = (time.time(), data)
+                self.s.synced, self.s.sync_retry_at = (time.time(), data), 0.0
                 self.fresh = True
             except bw.BitwardenError as e:
                 if e.status in (400, 401):
                     raise _Expired() from None
+                self.s.sync_retry_at = time.time() + OFFLINE_RETRY_S
+                if data is None and sb.ATTEMPT is not None:
+                    raise sb.NeedsWindow from None
                 if data is None or force:
                     raise sb.Locked(tr("Could not reach the Bitwarden server: {error}", error=str(e)))
                 self.offline_at = at
+            finally:
+                self.s.timeout = bw.TIMEOUT
         return data
 
     def _save_copy(self, data: dict, project: str | None, interactive: bool) -> None:
