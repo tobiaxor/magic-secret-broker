@@ -189,6 +189,18 @@ def scenario():
     spin(0.4)
     check("other saves and settings wait", change.resp is None and mode.resp is None)
 
+    def interrupted():
+        try:
+            with sb.without_windows():
+                sb.audit(secret="Cut", decision="notified")
+                sb.audit(action="tampered", vault="cut", decision="refused")
+                raise sb.NeedsWindow
+        except sb.NeedsWindow:
+            return True
+
+    on_tk(interrupted)
+    check("an attempt cut short logs no read, but keeps a tampering alarm", not rows(secret="Cut") and len(rows(vault="cut")) == 1)
+
     def ride():
         with sb.without_windows():
             with sb.state_lock(), sb.state_lock():

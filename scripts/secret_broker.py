@@ -132,9 +132,10 @@ def without_windows():
     finally:
         ATTEMPT = None
         for row in attempt.rows:
-            # The second run logs the program's admission again.
-            if finished or row.get("action") != "program":
+            # The second run logs the program's admission and the decision on a read (a row without an action) again.
+            if finished or row.get("action") not in (None, "program"):
                 _write_audit(row)
+
 
 EXIT_DENIED = 1
 EXIT_NOT_FOUND = 2

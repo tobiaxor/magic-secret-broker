@@ -187,8 +187,8 @@ class Session:
             if "out of date" in str(msg):
                 raise Stale(str(msg), e.code) from None
             raise BitwardenError(f"{method} {path}: HTTP {e.code}: {msg}", e.code) from None
-        except urllib.error.URLError as e:
-            raise BitwardenError(f"{method} {path}: {e.reason}") from None
+        except OSError as e:  # URLError, and the bare TimeoutError of a server that connects but does not answer
+            raise BitwardenError(f"{method} {path}: {getattr(e, 'reason', e)}") from None
         return _camel(json.loads(raw)) if raw else None
 
     def prelogin(self) -> dict:

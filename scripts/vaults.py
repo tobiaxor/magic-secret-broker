@@ -547,14 +547,17 @@ class BitwardenStore:
             if force:
                 raise sb.Locked(tr("The Bitwarden server is unreachable; the local copy is read-only."))
             self.offline_at = at
-        elif sb.ATTEMPT is not None and data is not None and time.time() < getattr(self.s, "sync_retry_at", 0.0):
-            self.offline_at = at
         elif force or data is None or time.time() - at > SYNC_MAX_AGE_S:
+            if sb.ATTEMPT is not None and time.time() < getattr(self.s, "sync_retry_at", 0.0):
+                if data is None or force:
+                    raise sb.NeedsWindow
+                self.offline_at = at
+                return data
             import bitwarden as bw
             try:
                 self.s.timeout = bw.TIMEOUT if sb.ATTEMPT is None else BESIDE_WINDOW_TIMEOUT_S
                 data = self.s.sync()
-                self.s.synced = (time.time(), data)
+                self.s.synced, self.s.sync_retry_at = (time.time(), data), 0.0
                 self.fresh = True
             except bw.BitwardenError as e:
                 if e.status in (400, 401):
