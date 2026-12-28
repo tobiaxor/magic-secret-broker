@@ -89,6 +89,7 @@ NO_FILE_TAG = "no-file"
 ALWAYS_LABEL = tr("Always in this project: the agent gets this secret without asking")
 KEYRING_SERVICE = "secret-broker"
 DIALOG_TIMEOUT_S = 180
+ARM_MS = 800
 
 STANDARD_FIELDS = {"password": "password", "username": "username", "url": "url", "notes": "notes"}
 
@@ -102,6 +103,38 @@ FORWARDED = ("list", "get", "set", "ask", "delete", "forget", "approvals", "mode
 STATE_KEY: bytes | None = None
 _LAST_MAC: dict[str, str] = {}
 _REPORTED: dict[str, str] = {}
+# Tray only, Tk thread only: the window on screen, and the windowless attempt running while it waits for the user.
+WINDOW = None
+ATTEMPT = None
+
+
+class NeedsWindow(BaseException):
+    """A windowless attempt reached a question for the user. Not an Exception: no handler on the way may swallow it."""
+
+
+class Attempt:
+    def __init__(self):
+        self.thread = threading.get_ident()
+        # Locks of the command that owns the window: it runs on this same thread, but its half-done work is not ours.
+        self.foreign = {key for key in list(_held) if key[0] == self.thread}
+        self.rows: list[dict] = []
+
+
+@contextlib.contextmanager
+def without_windows():
+    """Whatever would ask the user raises NeedsWindow instead; the command is then run again from the start, when it may ask."""
+    global ATTEMPT
+    attempt = ATTEMPT = Attempt()
+    finished = False
+    try:
+        yield
+        finished = True
+    finally:
+        ATTEMPT = None
+        for row in attempt.rows:
+            # The second run logs the program's admission again.
+            if finished or row.get("action") != "program":
+                _write_audit(row)
 
 EXIT_DENIED = 1
 EXIT_NOT_FOUND = 2
@@ -130,6 +163,8 @@ MONO = "Consolas"
 
 class _Dialog:
     def __init__(self, theme: str, window_title: str, heading: str, subheading: str, project: str | None):
+        if ATTEMPT is not None:
+            raise NeedsWindow
         import tkinter as tk
 
         try:
@@ -137,6 +172,8 @@ class _Dialog:
         except (AttributeError, OSError):
             pass
         self.tk = tk
+        self.theme = theme
+        self.opened = time.monotonic()
         self.t = THEMES[theme]
         self.root = root = tk.Toplevel(DIALOG_PARENT) if DIALOG_PARENT is not None else tk.Tk()
         root.withdraw()
@@ -226,9 +263,22 @@ class _Dialog:
         """The window steals focus, so a stray keypress from whatever the user was typing must not confirm."""
         for b in buttons:
             b.configure(state="disabled")
-        self.root.after(800, lambda: [b.configure(state="normal") for b in buttons])
+        self.root.after(ARM_MS, lambda: [b.configure(state="normal") for b in buttons])
+
+    @property
+    def settled(self) -> bool:
+        """Past the arming delay: other work may now hold up this window's events without a stray keypress confirming it."""
+        return time.monotonic() - self.opened > ARM_MS / 1000 + 0.2
+
+    def abandon(self) -> bool:
+        """Nobody waits for the answer any more: closing counts as a refusal. A window with typed text stays."""
+        if self.theme not in ("approve", "program"):
+            return False
+        self.root.destroy()
+        return True
 
     def run(self, focus) -> None:
+        global WINDOW
         root = self.root
         root.update_idletasks()
         w, h = root.winfo_reqwidth(), root.winfo_reqheight()
@@ -237,10 +287,15 @@ class _Dialog:
         root.lift()
         root.focus_force()
         focus.focus_set()
-        if DIALOG_PARENT is not None:
-            root.wait_window()
-        else:
-            root.mainloop()
+        self.opened = time.monotonic()
+        before, WINDOW = WINDOW, self
+        try:
+            if DIALOG_PARENT is not None:
+                root.wait_window()
+            else:
+                root.mainloop()
+        finally:
+            WINDOW = before
 
 
 def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: bool = False, offline: str = "") -> tuple[str, str]:
@@ -1087,6 +1142,8 @@ def file_lock(name: str, timeout: float):
     """Several agents can run the broker at once; one writer at a time per lock. Reentrant within a process."""
     # Keyed by thread: the tray writes state from both the Tk and the menu thread, and one must not ride on the other's lock.
     key = (threading.get_ident(), name)
+    if ATTEMPT is not None and key in ATTEMPT.foreign:
+        raise Locked(tr("Another secret-broker process is busy; try again."))
     if _held.get(key):
         _held[key] += 1
         try:
@@ -1489,8 +1546,16 @@ def ensure_tray(wait_s: float = 3.0) -> bool:
 
 
 def audit(**event) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     event["ts"] = datetime.now().isoformat(timespec="seconds")
+    attempt = ATTEMPT
+    if attempt is not None and attempt.thread == threading.get_ident():
+        attempt.rows.append(event)
+    else:
+        _write_audit(event)
+
+
+def _write_audit(event: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     with AUDIT_FILE.open("a", encoding="utf-8") as f:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 

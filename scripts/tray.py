@@ -701,23 +701,12 @@ def main() -> int:
                 calls.get_nowait()()
             except Exception:  # noqa: BLE001 - one failed action must not stop the tray
                 pass
+        try:
+            runner.tick()
+        except Exception:  # noqa: BLE001 - nor may one failed command
+            pass
 
-    run_lock = threading.Lock()
-
-    def on_run(req: dict) -> dict:
-        done = threading.Event()
-        box = {}
-
-        def go():
-            try:
-                box["resp"] = keeper.run_command(req)
-            finally:
-                done.set()
-
-        with run_lock:
-            calls.put(go)
-            done.wait()
-        return box.get("resp") or {"ok": False, "reason": "error"}
+    runner = keeper.Runner()
 
     sb.DIALOG_PARENT = root
     sb.VAULT_PROVIDER = keeper.KEEPER.vault
@@ -741,7 +730,7 @@ def main() -> int:
                 pass
 
     threading.Thread(target=poll_loop, daemon=True).start()
-    threading.Thread(target=vault_cache.serve, kwargs={"on_show": lambda: calls.put(lambda: secrets_window.show(by_user=False)), "on_run": on_run}, daemon=True).start()
+    threading.Thread(target=vault_cache.serve, kwargs={"on_show": lambda: calls.put(lambda: secrets_window.show(by_user=False)), "on_run": runner.submit}, daemon=True).start()
     root.after(100, pump)
     root.mainloop()
     k32.CloseHandle(mutex)

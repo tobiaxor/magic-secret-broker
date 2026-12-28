@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import threading
 
 import hello
 import secret_broker as sb
@@ -79,6 +80,9 @@ class Keeper:
         sb._LAST_MAC.clear()
 
     def _sign(self, challenge: bytes, create: bool = False) -> bytes | None:
+        if sb.ATTEMPT is not None:
+            raise sb.NeedsWindow
+
         def pump():
             hello.raise_prompt()
             self.pump()
@@ -196,9 +200,10 @@ KEEPER = Keeper()
 
 
 def run_command(req: dict) -> dict:
-    """One CLI command on behalf of a pipe client; must run on the Tk thread, one at a time."""
+    """One CLI command on behalf of a pipe client; must run on the Tk thread. Only Runner nests one inside another."""
     out, err = io.StringIO(), io.StringIO()
     code = sb.EXIT_LOCKED
+    outer = sb.REMOTE
     try:
         argv = [str(a) for a in req["argv"]]
         sb.REMOTE = {"cwd": str(req["cwd"]), "tty": bool(req.get("tty")), "stdout_file": req.get("stdout_file") or None,
@@ -214,5 +219,79 @@ def run_command(req: dict) -> dict:
     except Exception as e:  # noqa: BLE001 - the client gets an exit code, the tray keeps running
         err.write(f"{type(e).__name__}: {e}\n")
     finally:
-        sb.REMOTE = None
+        sb.REMOTE = outer
     return {"ok": True, "code": code, "out": out.getvalue(), "err": err.getvalue()}
+
+
+class Job:
+    def __init__(self, req: dict):
+        self.req = req
+        self.alive = req.get("alive") or (lambda: True)
+        self.done = threading.Event()
+        self.resp = {"ok": False, "reason": "error"}
+        self.tried = False
+        # Only reads are attempted beside an open window: they change nothing the command behind it may have loaded.
+        self.reads = (req.get("argv") or [None])[0] in ("get", "list")
+
+
+class Runner:
+    """Commands of all pipe clients, on the Tk thread. One at a time may open windows; while its window waits for the user,
+    reads that need no window are answered in between and everything else keeps its place in the queue."""
+
+    def __init__(self):
+        self.jobs: list[Job] = []
+        self.current: Job | None = None
+        self.attempting = False
+
+    def submit(self, req: dict) -> dict:
+        """Any thread; returns when the command has run."""
+        job = Job(req)
+        self.jobs.append(job)
+        job.done.wait()
+        return job.resp
+
+    def tick(self) -> None:
+        """Tk thread. An open window keeps the event loop running, so this is also called from inside `current`."""
+        if self.attempting:
+            return
+        if self.current is not None:
+            return self._beside_window()
+        while self.jobs:
+            self.current = job = self.jobs.pop(0)
+            try:
+                # Whoever gave up waiting gets no window.
+                if job.alive():
+                    job.resp = run_command(job.req)
+            finally:
+                self.current = None
+                job.done.set()
+                # The answer may have been a lasting consent that covers a waiting command too.
+                for other in list(self.jobs):
+                    other.tried = False
+
+    def _beside_window(self) -> None:
+        window = sb.WINDOW
+        if window is None:
+            return
+        if not self.current.alive() and window.abandon():
+            sb.audit(action="abandoned", decision="client-gone", command=str(self.current.req["argv"][0]))
+            return
+        if not window.settled:
+            return
+        for job in list(self.jobs):
+            if job.tried or not job.reads:
+                continue
+            job.tried = True
+            if job.alive():
+                self.attempting = True
+                try:
+                    with sb.without_windows():
+                        job.resp = run_command(job.req)
+                except sb.NeedsWindow:
+                    continue
+                finally:
+                    self.attempting = False
+            self.jobs.remove(job)
+            job.done.set()
+            # One per tick: the window stays responsive.
+            return

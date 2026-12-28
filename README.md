@@ -65,6 +65,8 @@ Exit codes: `0` OK, `1` denied or cancelled, `2` missing entry or field, `3` vau
 
 **`delete`** moves an entry to the vault's Recycle Bin after you confirm, and revokes its approvals in every project. It always asks: neither notify mode nor an "always" approval covers a deletion. Restore or empty the bin in the Secrets window.
 
+Where commands run in the tray (Windows Hello protection or a Bitwarden vault), it shows one window at a time. While that window waits for you, reads that need no window (`get` with a standing approval or in notify mode, `list`) are still answered; further questions and every other command wait their turn. When the command that asked is killed, its approval window closes and counts as a refusal; a window where you type or review something to save stays open.
+
 `init`, unlocking and `forget` have their own windows. With **Remember** ticked, the master password and derived key go to Windows Credential Manager, so later calls do not ask for it.
 
 ### The Secrets window
