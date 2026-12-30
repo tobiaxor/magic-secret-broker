@@ -16,6 +16,9 @@ def check(name, cond):
     results.append(bool(cond)); print(("PASS " if cond else "FAIL ") + name)
 
 e = {"project": "C:/p", "secret": "G/A", "field": "password", "decision": "notified", "reason": "x"}
+check("a read in the open five minutes gets a card", tray.wants_card({**e, "decision": "allow-all"}))
+check("the program check gets none", not tray.wants_card({"action": "program", "requested": "G/A", "decision": "allow-all"}))
+check("a standing approval gets none", not tray.wants_card({**e, "decision": "remembered"}))
 f = tray.RepeatFilter()
 check("first card is shown", f.allow(e, 100))
 check("repeat is dropped", not f.allow(e, 101))

@@ -20,6 +20,7 @@ PL = {
     'every read for 5 minutes': 'wszystko przez 5 minut',
     'without asking (5 minutes)': 'bez pytania (5 minut)',
     'every read allowed until {when}': 'wszystkie odczyty dozwolone do {when}',
+    'Reads are still allowed without asking: {error}': 'Odczyty nadal przechodzą bez pytania: {error}',
     'Ask again now ({state})': 'Pytaj znowu ({state})',
     'Always in this project': 'Zawsze w tym projekcie',
     '{n} lines': '{n} linii',

@@ -1279,7 +1279,14 @@ def allow_all_until() -> float | None:
 
 def set_allow_all(on: bool) -> None:
     with state_lock():
-        _save_state(ALLOW_ALL_FILE, {"until": time.time() + ALLOW_ALL_S} if on else {})
+        for left in range(9, -1, -1):
+            try:
+                return _save_state(ALLOW_ALL_FILE, {"until": time.time() + ALLOW_ALL_S} if on else {})
+            except PermissionError:
+                # Windows does not replace a file that another broker process is reading at this moment.
+                if not left:
+                    raise
+                time.sleep(0.05)
 
 
 PROGRAM_GRANTS = {"hour": 3600, "day": DAY_APPROVAL_S, "always": None}
@@ -1693,7 +1700,7 @@ def cmd_get(args) -> int:
         audit(project=project, secret=name, field=args.field, decision="remembered", **source)
     elif in_project and project_mode(project) == "notify" and ensure_tray():
         audit(project=project, secret=name, field=args.field, decision="notified", reason=args.reason or "", **source)
-    elif allow_all_until():
+    elif allow_all_until() and ensure_tray():
         audit(project=project, secret=name, field=args.field, decision="allow-all", reason=args.reason or "", **source)
     else:
         choice, comment = dialog_approve(name, args.field, project, args.reason or "", no_file, _age(copy_at) if copy_at else "")

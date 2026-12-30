@@ -179,6 +179,15 @@ def scenario():
     press("Deny")
     check("an admission is logged once, however often the command was tried", until(lambda: s.resp) and len(rows(action="program", decision="remembered")) == n + 1)
 
+    burst = [Client(["get", "B"], "asks", who=stranger("s3"))]
+    window()
+    burst += [Client(["get", n], "asks", who=stranger("s4")) for n in "ABC"]
+    spin(1.3)
+    press("Allow every read for 5 minutes")
+    check("one answer lets the whole queue of reads through", until(lambda: all(c.resp for c in burst)) and [c.out for c in burst] == ["value-B", "value-A", "value-B", "value-C"]
+          and sb.WINDOW is None)
+    on_tk(lambda: sb.set_allow_all(False))
+
     sb.grant_always(sb.project_root(project["free"]), "New")
     store = Client(["set", "New", "--generate"], "asks")
     window()

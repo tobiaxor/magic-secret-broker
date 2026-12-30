@@ -87,6 +87,11 @@ def _fields(e: dict) -> str:
     return e.get("field", "")
 
 
+def wants_card(e: dict) -> bool:
+    """A secret handed out or saved without a question; the check of the program behind it has a row of its own."""
+    return e.get("decision") in ("notified", "allow-all") and bool(e.get("secret"))
+
+
 class AuditTail:
     def __init__(self):
         self.pos = 0
@@ -95,7 +100,7 @@ class AuditTail:
         except FileNotFoundError:
             size = 0
         cutoff = time.time() - STARTUP_LOOKBACK_S
-        self.pending = [e for e in read_audit() if e.get("decision") == "notified" and _ts(e) >= cutoff]
+        self.pending = [e for e in read_audit() if wants_card(e) and _ts(e) >= cutoff]
         self.pos = size
 
     def new_events(self) -> list[dict]:
@@ -604,7 +609,12 @@ def main() -> int:
 
     def end_allow_all(_i, _it):
         def go():
-            sb.set_allow_all(False)
+            from tkinter import messagebox
+            try:
+                sb.set_allow_all(False)
+            except (sb.Locked, OSError) as e:
+                messagebox.showwarning("Secret broker", tr("Reads are still allowed without asking: {error}", error=e), parent=root)
+                return
             sb.audit(project="*", action="allow-all", decision="revoked-in-tray")
         calls.put(go)
 
@@ -615,10 +625,12 @@ def main() -> int:
             root.after(1000, watch_allow_all)
         except tk.TclError:
             return
-        now_until = sb.allow_all_until()
-        if now_until != open_until:
-            open_until = now_until
-            refresh_icon()
+        before, open_until = open_until, sb.allow_all_until()
+        if before != open_until:
+            try:
+                refresh_icon()
+            except Exception:  # noqa: BLE001 - tried again on the next tick
+                open_until = before
 
     def mode_title() -> str:
         if open_until:
@@ -750,7 +762,7 @@ def main() -> int:
                     continue
                 s = sb.load_settings()
                 for e in events:
-                    if e.get("decision") in ("notified", "allow-all") and sb.popup_wanted(s, e.get("secret", "")) and repeats.allow(e, time.monotonic()):
+                    if wants_card(e) and sb.popup_wanted(s, e.get("secret", "")) and repeats.allow(e, time.monotonic()):
                         calls.put(lambda e=e: popups.show(e))
                 calls.put(window.refresh)
             except Exception:  # noqa: BLE001 - a bad audit line must not kill the tray

@@ -177,10 +177,19 @@ try:
         for argv in (["get", "Group/New"], ["list"]):
             check(f"allow all covers {argv[0]}", run(k, argv, caller=c)["code"] == 0)
     check("allow all opens no window", len(asked) == 1 and not windows)
-    for argv in (["set", "Api", "--generate"], ["delete", "Api"], ["approvals"], ["mode", "notify"], ["cache", "off"], ["forget"]):
+    for argv in (["set", "Api", "--generate"], ["delete", "Api"], ["approvals"], ["mode", "notify"], ["cache", "off"], ["forget"],
+                 ["ask", "Api"], ["vault", "list"], ["migrate", "--to", "x"]):
         asked.clear()
         r = run(k, argv, caller=agent(agent=None, id="burst"))
         check(f"allow all does not cover {argv[0]}", r["code"] == sb.EXIT_DENIED and len(asked) == 1)
+    stored, sb.dialog_store = sb.dialog_store, lambda *a, **kw: (windows.append(a), (False, "", {}))[1]
+    deleted, sb.dialog_delete = sb.dialog_delete, lambda *a, **kw: (windows.append(a), (False, ""))[1]
+    for argv in (["set", "Api", "--generate"], ["delete", "Api"]):
+        windows.clear()
+        r = run(k, argv)
+        check(f"a trusted agent's {argv[0]} still asks", r["code"] == sb.EXIT_DENIED and len(windows) == 1)
+    sb.dialog_store, sb.dialog_delete = stored, deleted
+    windows.clear()
     sb.remember_program(agent(agent=None, id="banned"), "banned", "deny")
     check("always deny beats allow all", run(k, ["get", "Api"], caller=agent(agent=None, id="banned"))["code"] == sb.EXIT_DENIED)
     sb.forget_program("banned")
@@ -196,7 +205,7 @@ try:
     sealed = sb.ALLOW_ALL_FILE.read_text(encoding="utf-8")
     sb.set_allow_all(False)
     sb.ALLOW_ALL_FILE.write_text(sealed, encoding="utf-8")
-    check("an ended allow all cannot be put back", sb.allow_all_until() is None)
+    check("an ended allow all cannot be put back while the tray runs", sb.allow_all_until() is None)
     sb.ALLOW_ALL_FILE.write_text(json.dumps({"until": time.time() + 60}), encoding="utf-8")
     check("a forged allow all is ignored", sb.allow_all_until() is None)
     sb.set_allow_all(False)
