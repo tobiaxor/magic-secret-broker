@@ -2,7 +2,7 @@
 
 Run: <venv python> -E -s tests/test_keeper.py  (Windows; writes test entries to Credential Manager and removes them)
 """
-import contextlib, hashlib, hmac, io, os, sys, tempfile, threading, time, types
+import contextlib, hashlib, hmac, io, json, os, sys, tempfile, threading, time, types
 from pathlib import Path
 
 work = Path(tempfile.mkdtemp(prefix="sbkeep-"))
@@ -164,6 +164,47 @@ try:
     for _ in range(2):
         run(k, ["get", "Api"], caller=agent(agent=None, id="other"))
     check("once is not remembered", len(asked) == 5)
+    asked.clear()
+    answer = "all"
+    run(k, ["get", "Api"], caller=agent(agent=None, id="burst"))
+    until = sb.allow_all_until()
+    check("allow all lasts five minutes", until and abs(until - time.time() - 300) < 30)
+    answer = "deny"
+    approve = sb.dialog_approve
+    windows = []
+    sb.dialog_approve = lambda *a, **kw: (windows.append(a), ("deny", ""))[1]
+    for c in (agent(agent=None, id="burst"), agent(agent=None, id=None), agent()):
+        for argv in (["get", "Group/New"], ["list"]):
+            check(f"allow all covers {argv[0]}", run(k, argv, caller=c)["code"] == 0)
+    check("allow all opens no window", len(asked) == 1 and not windows)
+    for argv in (["set", "Api", "--generate"], ["delete", "Api"], ["approvals"], ["mode", "notify"], ["cache", "off"], ["forget"]):
+        asked.clear()
+        r = run(k, argv, caller=agent(agent=None, id="burst"))
+        check(f"allow all does not cover {argv[0]}", r["code"] == sb.EXIT_DENIED and len(asked) == 1)
+    sb.remember_program(agent(agent=None, id="banned"), "banned", "deny")
+    check("always deny beats allow all", run(k, ["get", "Api"], caller=agent(agent=None, id="banned"))["code"] == sb.EXIT_DENIED)
+    sb.forget_program("banned")
+    asked.clear()
+    real_time = sb.time.time
+    sb.time.time = lambda: real_time() + 305
+    r = run(k, ["get", "Api"], caller=agent(agent=None, id="burst"))
+    check("allow all runs out", r["code"] == sb.EXIT_DENIED and len(asked) == 1)
+    sb.time.time = real_time
+    sb.set_allow_all(False)
+    check("allow all ends early", run(k, ["get", "Api"], caller=agent(agent=None, id="burst"))["code"] == sb.EXIT_DENIED)
+    sb.set_allow_all(True)
+    sealed = sb.ALLOW_ALL_FILE.read_text(encoding="utf-8")
+    sb.set_allow_all(False)
+    sb.ALLOW_ALL_FILE.write_text(sealed, encoding="utf-8")
+    check("an ended allow all cannot be put back", sb.allow_all_until() is None)
+    sb.ALLOW_ALL_FILE.write_text(json.dumps({"until": time.time() + 60}), encoding="utf-8")
+    check("a forged allow all is ignored", sb.allow_all_until() is None)
+    sb.set_allow_all(False)
+    sb.dialog_approve = lambda *a, **kw: ("all", "")
+    r = run(k, ["get", "Group/New"])
+    check("the approval window opens the same five minutes", r["code"] == 0 and sb.allow_all_until())
+    sb.set_allow_all(False)
+    sb.dialog_approve = approve
     for argv in (["set", "Api", "--generate"], ["ask", "Api"], ["delete", "Api"], ["forget"], ["approvals"], ["mode", "notify"], ["cache", "off"]):
         answer = "deny"
         r = run(k, argv, caller=agent(agent=None, id=None))

@@ -34,6 +34,8 @@ DECISIONS = {
     "once": tr("once"),
     "day": tr("24 hours"),
     "always": tr("always in project"),
+    "all": tr("every read for 5 minutes"),
+    "allow-all": tr("without asking (5 minutes)"),
     "deny": tr("denied"),
     "blocked-file": tr("blocked (no-file → file)"),
     "ok": "OK",
@@ -594,9 +596,33 @@ def main() -> int:
 
     root.report_callback_exception = on_error
     calls: queue.Queue = queue.Queue()
+    open_until: float | None = None
     icon: pystray.Icon
 
+    def open_label(_it=None) -> str:
+        return tr("every read allowed until {when}", when=f"{datetime.fromtimestamp(open_until or 0):%H:%M:%S}")
+
+    def end_allow_all(_i, _it):
+        def go():
+            sb.set_allow_all(False)
+            sb.audit(project="*", action="allow-all", decision="revoked-in-tray")
+        calls.put(go)
+
+    def watch_allow_all() -> None:
+        """Tk thread: the menu shows the open period while it lasts, and nothing else re-reads its state."""
+        nonlocal open_until
+        try:
+            root.after(1000, watch_allow_all)
+        except tk.TclError:
+            return
+        now_until = sb.allow_all_until()
+        if now_until != open_until:
+            open_until = now_until
+            refresh_icon()
+
     def mode_title() -> str:
+        if open_until:
+            return "Secret broker — " + open_label()
         s = sb.load_settings()
         return (f"Secret broker — {tr('reading')}: {sb.MODES[s['default_mode']].lower()}, "
                 f"{tr('saving')}: {sb.MODES[s['write_default_mode']].lower()}")
@@ -664,6 +690,7 @@ def main() -> int:
         calls.put(lambda: (secrets_window.lock(render=False), root.destroy()))
 
     menu = pystray.Menu(
+        pystray.MenuItem(lambda _it: tr("Ask again now ({state})", state=open_label()), end_allow_all, visible=lambda _it: bool(open_until)),
         pystray.MenuItem(tr("Secrets…"), lambda _i, _it: calls.put(secrets_window.show), default=True),
         pystray.MenuItem(tr("Settings…"), lambda _i, _it: calls.put(lambda: window.show(0))),
         pystray.MenuItem(tr("History…"), lambda _i, _it: calls.put(lambda: window.show(1))),
@@ -723,7 +750,7 @@ def main() -> int:
                     continue
                 s = sb.load_settings()
                 for e in events:
-                    if e.get("decision") == "notified" and sb.popup_wanted(s, e.get("secret", "")) and repeats.allow(e, time.monotonic()):
+                    if e.get("decision") in ("notified", "allow-all") and sb.popup_wanted(s, e.get("secret", "")) and repeats.allow(e, time.monotonic()):
                         calls.put(lambda e=e: popups.show(e))
                 calls.put(window.refresh)
             except Exception:  # noqa: BLE001 - a bad audit line must not kill the tray
@@ -732,6 +759,7 @@ def main() -> int:
     threading.Thread(target=poll_loop, daemon=True).start()
     threading.Thread(target=vault_cache.serve, kwargs={"on_show": lambda: calls.put(lambda: secrets_window.show(by_user=False)), "on_run": runner.submit}, daemon=True).start()
     root.after(100, pump)
+    root.after(1000, watch_allow_all)
     root.mainloop()
     k32.CloseHandle(mutex)
     return 0

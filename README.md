@@ -59,7 +59,7 @@ Exit codes: `0` OK, `1` denied or cancelled, `2` missing entry or field, `3` vau
 
 | | |
 |---|---|
-| **`get`** asks: **Once**, **For 24 hours**, **Always in this project** or **Deny**. Nothing is asked when an approval already exists. Buttons arm after 0.8 s and Enter approves nothing, so a stray keypress cannot grant access. You can leave a comment for the agent when you deny ("use the test key"); it is printed on stderr. | ![get](docs/images/window-approve.png) |
+| **`get`** asks: **Once**, **For 24 hours**, **Always in this project**, **Allow every read for 5 minutes** or **Deny**. Nothing is asked when an approval already exists. Buttons arm after 0.8 s and Enter approves nothing, so a stray keypress cannot grant access. You can leave a comment for the agent when you deny ("use the test key"); it is printed on stderr. | ![get](docs/images/window-approve.png) |
 | **`ask`** lets *you* type a secret the agent needs (an API key from a web console). The agent supplies only the name, reason and username/URL hints. "Always in this project" is ticked for a new entry: untick it if the agent should ask before reading it. | ![ask](docs/images/window-ask.png) |
 | **`set`** saves a value the agent produced (a generated or rotated password) after you confirm. Changed fields are marked; the previous version stays in the entry's history. | ![set](docs/images/window-store.png) |
 
@@ -105,6 +105,8 @@ The tray icon (amber with a red dot while a global default is `notify`) opens a 
 ### Which programs may ask
 
 The broker looks at the program behind each command: the chain of parent processes and their digital signatures. Claude (signed by Anthropic), Codex (OpenAI) and Antigravity (`agy.exe` / `antigravity*.exe` signed by Google) are let in, and so is anything they start. Every other program stops at a window showing its path, signature, command line and who started it: **Once**, **For an hour**, **For 24 hours**, **Always**, **Deny** or **Always deny**. Closing the window or leaving it for three minutes denies.
+
+**Allow every read for 5 minutes**, in this window and in the approval window, answers a whole burst at once: until it runs out, every `get` and `list` goes through for every program, project and vault, without a window. Each secret read this way is logged and, unless a standing approval covers it, shows a notification card. Saving, deleting and changing settings still ask, and **Always deny** still refuses. The tray menu shows how long it lasts and ends it early with **Ask again now**. Use it only when you know what is asking: anything else running as you gets the same five minutes.
 
 A remembered answer is bound to the path and the publisher (or the file's hash when it is unsigned). For an interpreter such as Python or PowerShell it is also bound to the whole command line and the hash of the script; inline code and bare shells cannot be remembered. A consent covers one command on one secret (say `get Group/Title`); another secret or another command asks again. **Always deny** covers the whole program. The broker does not see files a script imports or code injected through variables such as `NODE_OPTIONS`, so a program posing as a remembered one gets the same secrets as that one, and no others without asking. Consents saved by versions that did not name a secret are ignored. Review and forget the answers in the tray's **Programs** tab.
 
@@ -174,7 +176,7 @@ secret-broker vault bind panpower          # in the project directory
 
 Environment variables `SECRET_BROKER_KDBX`, `SECRET_BROKER_KEYFILE`, `SECRET_BROKER_BACKUP_TASK`, `SECRET_BROKER_OFFLINE_DAYS` and `SECRET_BROKER_LANG` override the file. `SECRET_BROKER_STATE` (state folder) is honoured only together with `SECRET_BROKER_KDBX`, for tests.
 
-The state folder holds `approvals.json`, `approvals_day.json`, `settings.json`, `audit.jsonl` and `no_file.json`; none of them contain secret values. `offline/` holds the encrypted copies of Bitwarden vaults (see above); they are rebuilt from the server. Back up only the `.kdbx` file. Each write keeps the previous vault as `<vault>.bak`, which may contain rotated-out secrets.
+The state folder holds `approvals.json`, `approvals_day.json`, `allow_all.json`, `settings.json`, `audit.jsonl` and `no_file.json`; none of them contain secret values. `offline/` holds the encrypted copies of Bitwarden vaults (see above); they are rebuilt from the server. Back up only the `.kdbx` file. Each write keeps the previous vault as `<vault>.bak`, which may contain rotated-out secrets.
 
 ## Security model
 

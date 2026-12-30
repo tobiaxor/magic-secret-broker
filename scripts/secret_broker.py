@@ -76,13 +76,15 @@ def tr(text: str, **kw) -> str:
 APPROVALS_FILE = STATE_DIR / "approvals.json"
 DAY_APPROVALS_FILE = STATE_DIR / "approvals_day.json"
 DAY_APPROVAL_S = 24 * 3600
+ALLOW_ALL_FILE = STATE_DIR / "allow_all.json"
+ALLOW_ALL_S = 5 * 60
 AUDIT_FILE = STATE_DIR / "audit.jsonl"
 NO_FILE_STATE = STATE_DIR / "no_file.json"
 SETTINGS_FILE = STATE_DIR / "settings.json"
 PROGRAMS_FILE = STATE_DIR / "programs.json"
 VAULTS_FILE = STATE_DIR / "vaults.json"
 BINDINGS_FILE = STATE_DIR / "bindings.json"
-SEALED_FILES = (APPROVALS_FILE, DAY_APPROVALS_FILE, SETTINGS_FILE, PROGRAMS_FILE, VAULTS_FILE, BINDINGS_FILE)
+SEALED_FILES = (APPROVALS_FILE, DAY_APPROVALS_FILE, SETTINGS_FILE, PROGRAMS_FILE, VAULTS_FILE, BINDINGS_FILE, ALLOW_ALL_FILE)
 MODES = {"prompt": tr("Ask in a window"), "notify": tr("Notify only")}
 TRAY_MUTEX = r"Local\secret-broker-tray"
 NO_FILE_TAG = "no-file"
@@ -219,11 +221,17 @@ class _Dialog:
         self.tk.Label(box, text=text, font=(FONT, 10), bg=self.t["tint"], fg=fg, justify="left",
                       wraplength=self.px(440)).pack(anchor="w")
 
-    def button(self, text: str, command, primary: bool = False, side: str = "right"):
+    def allow_all_button(self, command):
+        row = self.tk.Frame(self.root, bg=FOOTER_BG, padx=self.px(22))
+        row.pack(fill="x")
+        self.tk.Frame(self.root, bg=FOOTER_BG, height=self.px(14)).pack(fill="x")
+        return self.button(tr("Allow every read for 5 minutes"), command, parent=row)
+
+    def button(self, text: str, command, primary: bool = False, side: str = "right", parent=None):
         a = self.t["accent"]
         bg, fg, hover = (a, "white", self.t["hover"]) if primary else (BG, FG, self.t["tint"])
         b = self.tk.Button(
-            self.footer, text=text, command=command, font=(FONT, 10, "bold" if primary else "normal"),
+            parent or self.footer, text=text, command=command, font=(FONT, 10, "bold" if primary else "normal"),
             bg=bg, fg=fg, activebackground=hover, activeforeground=fg,
             disabledforeground=self.t["soft"] if primary else MUTED,
             relief="flat", bd=0, cursor="hand2", padx=self.px(16), pady=self.px(7),
@@ -332,13 +340,14 @@ def dialog_approve(secret: str, field: str, project: str, reason: str, no_file: 
     always = d.button(tr("Always in this project"), lambda: pick("always"))
     d.root.bind("<Escape>", lambda _e: pick("deny"))
     d.root.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
-    d.arm_after_delay(once, day, always)
+    everything = d.allow_all_button(lambda: pick("all"))
+    d.arm_after_delay(once, day, always, everything)
     d.run(deny)
     return result["choice"], comment.get().strip() if result["choice"] == "deny" else ""
 
 
 def dialog_program(caller, command: str, secret: str, project: str, reason: str, rememberable: bool) -> str:
-    """once / hour / day / always / deny / never; closing the window or the timeout denies this one request."""
+    """once / hour / day / always / all / deny / never; closing the window or the timeout denies this one request."""
     result = {"choice": "deny"}
     d = _Dialog("program", tr("Secret broker — unknown program"), tr("An unknown program wants into the vault"), f"secret-broker {command}", project)
     tk = d.tk
@@ -376,6 +385,8 @@ def dialog_program(caller, command: str, secret: str, project: str, reason: str,
     if rememberable:
         armed += [d.button(tr("For an hour"), lambda: pick("hour")), d.button(tr("For 24 hours"), lambda: pick("day")),
                   d.button(tr("Always"), lambda: pick("always"))]
+    if command in READS:
+        armed.append(d.allow_all_button(lambda: pick("all")))
     d.root.bind("<Escape>", lambda _e: pick("deny"))
     d.root.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
     d.arm_after_delay(*armed)
@@ -1256,6 +1267,21 @@ def load_programs() -> dict:
     return {k: v for k, v in _load_state(PROGRAMS_FILE).items() if live(v)}
 
 
+# What "every read for 5 minutes" covers: nothing that changes the vault, the consents or the settings.
+READS = ("get", "list")
+
+
+def allow_all_until() -> float | None:
+    until = _load_state(ALLOW_ALL_FILE).get("until")
+    now = time.time()
+    return until if isinstance(until, (int, float)) and now < until <= now + ALLOW_ALL_S + 5 else None
+
+
+def set_allow_all(on: bool) -> None:
+    with state_lock():
+        _save_state(ALLOW_ALL_FILE, {"until": time.time() + ALLOW_ALL_S} if on else {})
+
+
 PROGRAM_GRANTS = {"hour": 3600, "day": DAY_APPROVAL_S, "always": None}
 
 
@@ -1304,17 +1330,23 @@ def admit(args) -> int | None:
     secret = getattr(args, "name", "") or ""
     scope = program_scope(args.cmd, secret)
     known = known_program(ident, scope)
-    if known and known["decision"] == "allow" and VAULT_PROVIDER is not None and protected() and STATE_KEY is None:
+    everything = args.cmd in READS and allow_all_until()
+    if (known["decision"] == "allow" if known else everything) and VAULT_PROVIDER is not None and protected() and STATE_KEY is None:
         VAULT_PROVIDER(False)
         known = known_program(ident, scope)
+        everything = args.cmd in READS and allow_all_until()
     if known:
         choice = "remembered" if known["decision"] == "allow" else "deny"
+    elif everything:
+        choice = "allow-all"
     else:
         choice = dialog_program(who, args.cmd, secret, project_root(_cwd()), getattr(args, "reason", "") or "", ident is not None)
         if choice in PROGRAM_GRANTS:
             remember_program(who, ident, "allow", scope, PROGRAM_GRANTS[choice])
         elif choice == "never":
             remember_program(who, ident, "deny")
+        elif choice == "all":
+            set_allow_all(True)
     audit(action="program", command=args.cmd, requested=secret, decision=choice, program=who.name, path=who.path, trail=who.trail)
     if choice in ("deny", "never"):
         return fail(tr("The user does not let {program} use the vault.", program=who.name), EXIT_DENIED)
@@ -1661,6 +1693,8 @@ def cmd_get(args) -> int:
         audit(project=project, secret=name, field=args.field, decision="remembered", **source)
     elif in_project and project_mode(project) == "notify" and ensure_tray():
         audit(project=project, secret=name, field=args.field, decision="notified", reason=args.reason or "", **source)
+    elif allow_all_until():
+        audit(project=project, secret=name, field=args.field, decision="allow-all", reason=args.reason or "", **source)
     else:
         choice, comment = dialog_approve(name, args.field, project, args.reason or "", no_file, _age(copy_at) if copy_at else "")
         audit(project=project, secret=name, field=args.field, decision=choice, reason=args.reason or "", comment=comment, **source)
@@ -1670,6 +1704,8 @@ def cmd_get(args) -> int:
             grant_always(project, name)
         elif choice == "day":
             grant_day(project, name)
+        elif choice == "all":
+            set_allow_all(True)
     if copy_at:
         print(tr("NOTE: the server is unreachable; '{name}' comes from the local copy made {age} ago and may be out of date.",
                  name=name, age=_age(copy_at)), file=sys.stderr)
